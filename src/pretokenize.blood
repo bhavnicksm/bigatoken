@@ -67,7 +67,8 @@ priv fn is_unicode_letter(cp: u32) -> bool {
         || (cp >= 2304 && cp <= 2405)
         || (cp >= 3584 && cp <= 3711)
         || (cp >= 7680 && cp <= 8191)
-        || (cp >= 12352 && cp <= 12543)
+        || (cp >= 12352 && cp <= 12538)
+        || (cp >= 12540 && cp <= 12543)
         || (cp >= 13312 && cp <= 19903)
         || (cp >= 19968 && cp <= 40959)
         || (cp >= 44032 && cp <= 55203)
@@ -297,13 +298,30 @@ priv fn advance_cl100k_family(
     advance_ws_newline(text, pos, end, multi_newline)
 }
 
+priv fn is_unicode_upper(cp: u32) -> bool {
+    (cp >= 192 && cp <= 214)
+        || (cp >= 216 && cp <= 222)
+        || (cp >= 913 && cp <= 937)
+        || (cp >= 1024 && cp <= 1071)
+}
+
+priv fn is_unicode_lower(cp: u32) -> bool {
+    (cp >= 223 && cp <= 246)
+        || (cp >= 248 && cp <= 255)
+        || (cp >= 945 && cp <= 969)
+        || (cp >= 1072 && cp <= 1119)
+}
+
 priv fn is_o200k_upper_or_other(text: str, at: u64) -> bool {
     let b = text.byte(at)
     if b < 128 {
         return is_ascii_upper(b)
     }
     let d = std.text.decode_char(text, at)
-    is_unicode_mark(d.c) || (is_unicode_letter(d.c) && (d.c < 224 || d.c >= 12352))
+    if is_unicode_lower(d.c) {
+        return false
+    }
+    is_unicode_mark(d.c) || is_unicode_upper(d.c) || is_unicode_letter(d.c)
 }
 
 priv fn is_o200k_lower_or_other(text: str, at: u64) -> bool {
@@ -312,7 +330,10 @@ priv fn is_o200k_lower_or_other(text: str, at: u64) -> bool {
         return is_ascii_lower(b)
     }
     let d = std.text.decode_char(text, at)
-    is_unicode_mark(d.c) || is_unicode_letter(d.c)
+    if is_unicode_upper(d.c) {
+        return false
+    }
+    is_unicode_mark(d.c) || is_unicode_lower(d.c) || is_unicode_letter(d.c)
 }
 
 priv fn advance_o200k(text: str, pos: u64, end: u64) -> u64 {
