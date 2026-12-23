@@ -2132,3 +2132,46 @@ pub fn BigaTokenizer.builtin_gpt2() -> BigaTokenizer {
     tok.add_special_token("<|endoftext|>", tok.vocab_size().to_u32())
     tok
 }
+
+priv fn path_ends_with(s: str, suffix: str) -> bool {
+    if suffix.len() > s.len() {
+        return false
+    }
+    let off = s.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if s.byte(off + i) != suffix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn load_tokenizer(
+    scheme_name: str,
+    vocab_path: str,
+    vocab_content: str,
+) -> BigaTokenizer fails { Error } {
+    let is_auto = scheme_name == "auto" || scheme_name.is_empty()
+    if is_auto && !vocab_path.is_empty() && path_ends_with(vocab_path, ".json") {
+        return BigaTokenizer.from_hf_json_auto(vocab_content)?
+    }
+    let resolved_name = if is_auto { "gpt2" } else { scheme_name }
+    let scheme = match PretokenizerType.from_name(resolved_name) {
+        .Some(s) => s,
+        .None => match PretokenizerType.from_split_regex(resolved_name) {
+            .Some(s) => s,
+            .None => fail Error.Config {
+                message: "unknown scheme '$scheme_name' (expected: auto, gpt2, cl100k, qwen2, qwen35, olmo3, deepseek_v3, o200k, nemotron, nemotron_right_aligned, kimi, sentencepiece)",
+            },
+        },
+    }
+    if vocab_path.is_empty() {
+        let tok = BigaTokenizer.builtin_gpt2()
+        tok.scheme = scheme
+        return tok
+    }
+    if path_ends_with(vocab_path, ".json") {
+        return BigaTokenizer.from_hf_json(vocab_content, scheme)?
+    }
+    BigaTokenizer.from_tiktoken(vocab_content, scheme)?
+}
