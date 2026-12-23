@@ -5,7 +5,7 @@ pub struct CliOptions {
     @cli.Command(short: "v")
     pub vocab: str = "",
     @cli.Command(short: "s")
-    pub scheme: str = "gpt2",
+    pub scheme: str = "auto",
     @cli.Command(short: "f")
     pub file: str = "",
     @cli.Command(short: "j")
@@ -20,6 +20,8 @@ pub struct CliOptions {
     pub max_cache_mb: u64 = 0,
     @cli.Command(short: "b")
     pub batch: bool = false,
+    @cli.Command(short: "r")
+    pub bench_iters: u64 = 0,
 }
 
 priv fn ends_with(s: str, suffix: str) -> bool {
@@ -40,12 +42,17 @@ pub fn load_tokenizer(
     vocab_path: str,
     vocab_content: str,
 ) -> BigaTokenizer fails { Error } {
-    let scheme = match PretokenizerType.from_name(scheme_name) {
+    let is_auto = scheme_name == "auto" || scheme_name.is_empty()
+    if is_auto && !vocab_path.is_empty() && ends_with(vocab_path, ".json") {
+        return BigaTokenizer.from_hf_json_auto(vocab_content)?
+    }
+    let resolved_name = if is_auto { "gpt2" } else { scheme_name }
+    let scheme = match PretokenizerType.from_name(resolved_name) {
         .Some(s) => s,
-        .None => match PretokenizerType.from_split_regex(scheme_name) {
+        .None => match PretokenizerType.from_split_regex(resolved_name) {
             .Some(s) => s,
             .None => fail Error.Config {
-                message: "unknown scheme '$scheme_name' (expected: gpt2, cl100k, qwen2, o200k)",
+                message: "unknown scheme '$scheme_name' (expected: auto, gpt2, cl100k, qwen2, qwen35, olmo3, deepseek_v3, o200k, nemotron, nemotron_right_aligned, kimi, sentencepiece)",
             },
         },
     }
@@ -80,6 +87,16 @@ priv fn run_cli() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.s
     let tok = load_tokenizer(opts.scheme, opts.vocab, vocab_content)?
     if opts.max_cache_mb > 0 {
         tok.set_max_cache_bytes(opts.max_cache_mb * 1024 * 1024)
+    }
+    if opts.bench_iters > 0 {
+        let total_tokens: u64 = 0
+        for _ in 0..opts.bench_iters {
+            let ids = tok.encode(text)
+            total_tokens = total_tokens + ids.len()
+        }
+        let total_bytes = text.len() * opts.bench_iters
+        std.sys.Stdio.write_out("bytes=$total_bytes tokens=$total_tokens iters=${opts.bench_iters}\n")?
+        return
     }
     if opts.pretokenize {
         let spans = pretokenize_spans(tok.scheme, text, 0, text.len())

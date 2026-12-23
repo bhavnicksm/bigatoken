@@ -92,7 +92,7 @@ pub fn bpe_merge_small(table: PairRankTable, mut symbols: Vec<u32>) {
         if best_rank == NO_MERGE {
             break
         }
-        symbols[best_pos] = best_rank
+        symbols[best_pos] = table.merged_id(best_rank)
         let k = best_pos + 1
         while k + 1 < cur_len {
             symbols[k] = symbols[k + 1]
@@ -152,9 +152,9 @@ pub fn bpe_merge_heap(table: PairRankTable, mut symbols: Vec<u32>, mut scratch: 
             continue
         }
         let right = right_u32.to_u64()
-        let merged = table.rank(symbols[pos], symbols[right])
-        if merged == expected {
-            symbols[pos] = merged
+        let merged_rank = table.rank(symbols[pos], symbols[right])
+        if merged_rank == expected {
+            symbols[pos] = table.merged_id(merged_rank)
             let rr = scratch.next[right]
             scratch.next[pos] = rr
             if rr != NO_MERGE {
