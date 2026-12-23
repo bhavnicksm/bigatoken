@@ -322,6 +322,57 @@ priv fn gen_text(mut random: std.Tape) -> str {
     buf.to_str() ?? ""
 }
 
+test "review fixes: kimi han, combining marks, deepseek cjk newline, right-aligned O(n), spm unk/space, unicode ws strip" {
+    // Kimi: space before Han does not merge " 世界hello"
+    let kimi_spans = pretokenize_spans(.Kimi, " 世界hello", 0, 12)
+    assert kimi_spans.len() == 3
+    assert kimi_spans[0].end - kimi_spans[0].start == 1
+
+    // Combining accent stays attached to case-aware word in Kimi/Nemotron
+    let decomposed = "Cafe\u{0301}"
+    let n_spans = pretokenize_spans(.Nemotron, decomposed, 0, decomposed.len())
+    assert n_spans.len() == 1
+    let k_spans = pretokenize_spans(.Kimi, decomposed, 0, decomposed.len())
+    assert k_spans.len() == 1
+
+    // DeepSeek V3: middle-dot at end of CJK region does not absorb following newline
+    let ds_text = "・\n"
+    let ds_spans = pretokenize_spans(.DeepSeekV3, ds_text, 0, ds_text.len())
+    assert ds_spans.len() == 2
+
+    // Right-aligned Nemotron digits: O(N) on long digit runs
+    let long_digits = "12345678901234567890"
+    let d_spans = pretokenize_spans(.NemotronRightAligned, long_digits, 0, long_digits.len())
+    assert d_spans.len() == 7
+    assert d_spans[0].end - d_spans[0].start == 2
+
+    // SentencePiece: leading space does not double-prepend ▁, and unknown char emits unk_token
+    let spm_json = "{\"model\":{\"vocab\":{\"<unk>\":0,\"▁\":1,\"a\":2},\"merges\":[],\"byte_fallback\":false,\"unk_token\":\"<unk>\"},\"pre_tokenizer\":{\"type\":\"Metaspace\",\"prepend_scheme\":\"always\"}}"
+    let spm = BigaTokenizer.from_hf_json_auto(spm_json)?
+    let sp_ids = spm.encode(" a")
+    assert sp_ids.len() == 2
+    assert sp_ids[0] == 1
+    assert sp_ids[1] == 2
+    let unk_ids = spm.encode("z")
+    assert unk_ids.len() == 2
+    assert unk_ids[0] == 1
+    assert unk_ids[1] == 0
+
+    // Added token lstrip/rstrip absorbs Unicode NBSP (U+00A0)
+    let tok = BigaTokenizer.builtin_gpt2()
+    tok.add_added_token(AddedTokenDef {
+        content: "<|nb|>",
+        id: 50001,
+        special: true,
+        lstrip: true,
+        rstrip: true,
+        single_word: false,
+    })
+    let nb_ids = tok.encode("a\u{00A0}<|nb|>\u{00A0}b")
+    assert nb_ids.len() == 3
+    assert nb_ids[1] == 50001
+}
+
 test "property: encode/decode roundtrip and count consistency across schemes" (seed: u64, mut random: std.Tape) {
     let text = gen_text(mut random)
     let tok = BigaTokenizer.builtin_gpt2()

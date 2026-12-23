@@ -22,6 +22,7 @@ pub struct BigaTokenizer {
     ignore_merges: bool,
     is_sentencepiece: bool,
     prepend_scheme: PrependScheme,
+    unk_id: u32,
     char_to_id: Map<str, u32>,
     token_arena: Vec<u32>,
     short_cache: ShortPretokenCache,
@@ -57,8 +58,70 @@ priv fn is_word_byte(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
-priv fn is_ws_byte(b: u8) -> bool {
-    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+priv fn is_unicode_ws_cp(cp: u32) -> bool {
+    cp == 32
+        || cp == 9
+        || cp == 10
+        || cp == 11
+        || cp == 12
+        || cp == 13
+        || cp == 133
+        || cp == 160
+        || cp == 5760
+        || (cp >= 8192 && cp <= 8202)
+        || cp == 8232
+        || cp == 8233
+        || cp == 8239
+        || cp == 8287
+        || cp == 12288
+}
+
+priv fn strip_ws_right(text: str, seg_start: u64, limit: u64) -> u64 {
+    let at = limit
+    while at > seg_start {
+        let prev = at - 1
+        let b = text.byte(prev)
+        if b < 128 {
+            if is_unicode_ws_cp(b.to_u32()) {
+                at = prev
+                continue
+            }
+            break
+        }
+        // Step back to UTF-8 lead byte
+        let p = prev
+        while p > seg_start && (text.byte(p) & 192) == 128 {
+            p = p - 1
+        }
+        let d = std.text.decode_char(text, p)
+        if is_unicode_ws_cp(d.c) {
+            at = p
+        } else {
+            break
+        }
+    }
+    at
+}
+
+priv fn strip_ws_left(text: str, start: u64, end: u64) -> u64 {
+    let at = start
+    while at < end {
+        let b = text.byte(at)
+        if b < 128 {
+            if is_unicode_ws_cp(b.to_u32()) {
+                at = at + 1
+                continue
+            }
+            break
+        }
+        let d = std.text.decode_char(text, at)
+        if is_unicode_ws_cp(d.c) {
+            at = at + d.len
+        } else {
+            break
+        }
+    }
+    at
 }
 
 priv fn encode_pretoken_uncached(
@@ -208,11 +271,12 @@ priv fn encode_sentencepiece_segment(
     }
     let norm: Vec<u8> = Vec.with_capacity((end - start) * 2 + 4)
     if need_prepend {
-        // Don't double-prepend if input already starts with ▁
-        let starts_meta = end - start >= 3
-            && text.byte(start) == 226
-            && text.byte(start + 1) == 150
-            && text.byte(start + 2) == 129
+        // Don't double-prepend if input already starts with ▁ or an ASCII space (which becomes ▁)
+        let starts_meta = text.byte(start) == ' '
+            || (end - start >= 3
+                && text.byte(start) == 226
+                && text.byte(start + 1) == 150
+                && text.byte(start + 2) == 129)
         if !starts_meta {
             norm.push(226)
             norm.push(150)
@@ -238,12 +302,19 @@ priv fn encode_sentencepiece_segment(
         if tok.char_to_id.lookup(ch) is .Some(cid) {
             tok.symbol_scratch.push(cid)
         } else {
-            for j in at..(at + d.len) {
-                let b = norm_str.byte(j).to_u64()
-                let bid = tok.byte_to_id[b]
-                if bid != NO_MERGE {
-                    tok.symbol_scratch.push(bid)
+            let all_fb = for j in at..(at + d.len) {
+                if tok.byte_to_id[norm_str.byte(j).to_u64()] == NO_MERGE {
+                    break false
                 }
+            } else {
+                true
+            }
+            if all_fb {
+                for j in at..(at + d.len) {
+                    tok.symbol_scratch.push(tok.byte_to_id[norm_str.byte(j).to_u64()])
+                }
+            } else if tok.unk_id != NO_MERGE {
+                tok.symbol_scratch.push(tok.unk_id)
             }
         }
         at = at + d.len
@@ -268,6 +339,22 @@ priv fn encode_segment(
     }
     let at = start
     while at < end {
+        if tok.scheme == .NemotronRightAligned && is_digit_at(text, at) {
+            let run = scan_digit_run(text, at, end)
+            let rem = run.start % 3
+            let first = if rem == 0 { 3 } else { rem }
+            let next = scan_digits_n(text, at, run.end, first)
+            let hit = encode_pretoken_hit(mut tok, text, at, next)
+            append_hit_tokens(hit, tok.token_arena, mut out)
+            at = next
+            while at < run.end {
+                let g_end = scan_digits_n(text, at, run.end, 3)
+                let g_hit = encode_pretoken_hit(mut tok, text, at, g_end)
+                append_hit_tokens(g_hit, tok.token_arena, mut out)
+                at = g_end
+            }
+            continue
+        }
         let next = advance_pretoken(tok.scheme, text, at, end)
         let hit = encode_pretoken_hit(mut tok, text, at, next)
         append_hit_tokens(hit, tok.token_arena, mut out)
@@ -293,22 +380,20 @@ pub fn BigaTokenizer.encode_range(
         if tok.added_first_byte[text.byte(at).to_u64()] {
             if match_added_at(tok.added_tokens, text, seg_start, at, end) is .Some(m) {
                 let def = tok.added_tokens[m.start]
-                let left_end = at
-                if def.lstrip {
-                    while left_end > seg_start && is_ws_byte(text.byte(left_end - 1)) {
-                        left_end = left_end - 1
-                    }
+                let left_end = if def.lstrip {
+                    strip_ws_right(text, seg_start, at)
+                } else {
+                    at
                 }
                 if left_end > seg_start {
                     encode_segment(mut tok, text, seg_start, left_end, first_seg, mut out)
                     first_seg = false
                 }
                 out.push(def.id)
-                let right_start = m.end
-                if def.rstrip {
-                    while right_start < end && is_ws_byte(text.byte(right_start)) {
-                        right_start = right_start + 1
-                    }
+                let right_start = if def.rstrip {
+                    strip_ws_left(text, m.end, end)
+                } else {
+                    m.end
                 }
                 at = right_start
                 seg_start = at
@@ -537,6 +622,7 @@ priv fn build_from_vocab_entries(
         ignore_merges: false,
         is_sentencepiece: false,
         prepend_scheme: .Never,
+        unk_id: NO_MERGE,
         char_to_id: Map.new(),
         token_arena: [],
         short_cache: ShortPretokenCache.new(10),
@@ -728,6 +814,7 @@ priv struct HfModelPairs {
     merges: Vec<Vec<str>> = [],
     byte_fallback: bool = false,
     ignore_merges: bool = false,
+    unk_token: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -743,6 +830,7 @@ priv struct HfModelLegacy {
     merges: Vec<str> = [],
     byte_fallback: bool = false,
     ignore_merges: bool = false,
+    unk_token: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -815,6 +903,7 @@ priv fn build_hf_tokenizer(
     merge_rights: Vec<str>,
     byte_fallback: bool,
     ignore_merges: bool,
+    unk_token: Option<str>,
     added_raw: Vec<HfAddedToken>,
     pt: HfPreTokenizer,
     scheme_override: Option<PretokenizerType>,
@@ -947,6 +1036,13 @@ priv fn build_hf_tokenizer(
         }
     }
 
+    let unk_id: u32 = match unk_token {
+        .Some(ut) => match vocab.lookup(ut) {
+            .Some(uid) => uid,
+            .None => NO_MERGE,
+        },
+        .None => NO_MERGE,
+    }
     let table = PairRankTable.build(rules)
     let tok = BigaTokenizer {
         scheme,
@@ -958,6 +1054,7 @@ priv fn build_hf_tokenizer(
         ignore_merges,
         is_sentencepiece: is_sp,
         prepend_scheme: prepend,
+        unk_id,
         char_to_id: move char_to_id,
         token_arena: [],
         short_cache: ShortPretokenCache.new(10),
@@ -1004,6 +1101,7 @@ priv fn load_hf_json_inner(
             rights,
             parsed.model.byte_fallback,
             parsed.model.ignore_merges,
+            parsed.model.unk_token,
             parsed.added_tokens,
             pt,
             scheme_override,
@@ -1037,6 +1135,7 @@ priv fn load_hf_json_inner(
         rights,
         parsed.model.byte_fallback,
         parsed.model.ignore_merges,
+        parsed.model.unk_token,
         parsed.added_tokens,
         pt_legacy,
         scheme_override,
@@ -1130,6 +1229,7 @@ pub fn BigaTokenizer.builtin_gpt2() -> BigaTokenizer {
         ignore_merges: false,
         is_sentencepiece: false,
         prepend_scheme: .Never,
+        unk_id: NO_MERGE,
         char_to_id: Map.new(),
         token_arena: [],
         short_cache: ShortPretokenCache.new(10),

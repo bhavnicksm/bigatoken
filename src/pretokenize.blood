@@ -203,8 +203,8 @@ priv fn scan_digits_max(text: str, start: u64, end: u64, max_n: u64) -> u64 {
     at
 }
 
-priv fn scan_digits_right_aligned(text: str, start: u64, end: u64) -> u64 {
-    // Count full contiguous digit run, then emit (n % 3) or 3 if divisible by 3.
+/// Scans a contiguous digit run starting at `start`, returning `Span { start: digit_count, end: run_end }`.
+pub fn scan_digit_run(text: str, start: u64, end: u64) -> Span {
     let at = start
     let total: u64 = 0
     while at < end {
@@ -215,7 +215,22 @@ priv fn scan_digits_right_aligned(text: str, start: u64, end: u64) -> u64 {
         at = at + c.end
         total = total + 1
     }
-    let rem = total % 3
+    Span { start: total, end: at }
+}
+
+/// Returns true when the codepoint at `pos` is a Unicode digit.
+pub fn is_digit_at(text: str, pos: u64) -> bool {
+    class_at(text, pos).start == 1
+}
+
+/// Advances up to `max_n` digits starting at `start` within `text[..end]`.
+pub fn scan_digits_n(text: str, start: u64, end: u64, max_n: u64) -> u64 {
+    scan_digits_max(text, start, end, max_n)
+}
+
+priv fn scan_digits_right_aligned(text: str, start: u64, end: u64) -> u64 {
+    let run = scan_digit_run(text, start, end)
+    let rem = run.start % 3
     let take = if rem == 0 { 3 } else { rem }
     scan_digits_max(text, start, end, take)
 }
@@ -326,6 +341,7 @@ priv fn advance_cl100k_family(
     include_marks: bool,
     right_aligned_digits: bool,
     allow_contractions: bool,
+    separate_han: bool,
 ) -> u64 {
     let b0 = text.byte(pos)
     if allow_contractions && b0 == '\'' {
@@ -335,15 +351,37 @@ priv fn advance_cl100k_family(
         }
     }
     let c0 = class_at_marks(text, pos, include_marks)
-    if c0.start == 0 {
-        return scan_class_marks(text, pos + c0.end, end, 0, include_marks)
+    if c0.start == 0 && (!separate_han || is_han_at(text, pos).start == 0) {
+        let at = pos + c0.end
+        while at < end {
+            if separate_han && is_han_at(text, at).start == 1 {
+                break
+            }
+            let c = class_at_marks(text, at, include_marks)
+            if c.start != 0 {
+                break
+            }
+            at = at + c.end
+        }
+        return at
     }
     if b0 != '\r' && b0 != '\n' && c0.start != 1 {
         let after0 = pos + c0.end
         if after0 < end {
             let c1 = class_at_marks(text, after0, include_marks)
-            if c1.start == 0 {
-                return scan_class_marks(text, after0 + c1.end, end, 0, include_marks)
+            if c1.start == 0 && (!separate_han || is_han_at(text, after0).start == 0) {
+                let at = after0 + c1.end
+                while at < end {
+                    if separate_han && is_han_at(text, at).start == 1 {
+                        break
+                    }
+                    let c = class_at_marks(text, at, include_marks)
+                    if c.start != 0 {
+                        break
+                    }
+                    at = at + c.end
+                }
+                return at
             }
         }
     }
@@ -452,12 +490,12 @@ priv fn advance_o200k_family(
         }
     }
     let b0 = text.byte(pos)
-    let c0 = class_at(text, pos)
+    let c0 = class_at_marks(text, pos, true)
     let letter_start = pos
     let has_prefix = false
     if c0.start != 0 && c0.start != 1 && b0 != '\r' && b0 != '\n' {
         let after0 = pos + c0.end
-        if after0 < end && class_at(text, after0).start == 0 {
+        if after0 < end && class_at_marks(text, after0, true).start == 0 {
             if !separate_han || is_han_at(text, after0).start == 0 {
                 letter_start = after0
                 has_prefix = true
@@ -466,11 +504,11 @@ priv fn advance_o200k_family(
     }
     if (c0.start == 0 && (!separate_han || is_han_at(text, pos).start == 0)) || has_prefix {
         let at = letter_start
-        while at < end && class_at(text, at).start == 0 && is_o200k_upper_or_other(text, at, separate_han) {
-            at = at + class_at(text, at).end
+        while at < end && class_at_marks(text, at, true).start == 0 && is_o200k_upper_or_other(text, at, separate_han) {
+            at = at + class_at_marks(text, at, true).end
         }
-        while at < end && class_at(text, at).start == 0 && is_o200k_lower_or_other(text, at, separate_han) {
-            at = at + class_at(text, at).end
+        while at < end && class_at_marks(text, at, true).start == 0 && is_o200k_lower_or_other(text, at, separate_han) {
+            at = at + class_at_marks(text, at, true).end
         }
         if at > letter_start {
             if allow_contractions {
@@ -492,6 +530,7 @@ priv fn advance_o200k_family(
         false,
         right_aligned_digits,
         allow_contractions,
+        separate_han,
     )
 }
 
@@ -555,7 +594,7 @@ priv fn advance_deepseek_v3(text: str, pos: u64, end: u64) -> u64 {
             }
             at = at + cm.end
         }
-        while at < end && (text.byte(at) == '\r' || text.byte(at) == '\n') {
+        while !in_cjk && at < end && (text.byte(at) == '\r' || text.byte(at) == '\n') {
             at = at + 1
         }
         return at
@@ -569,7 +608,7 @@ priv fn advance_deepseek_v3(text: str, pos: u64, end: u64) -> u64 {
             }
             at = at + cm.end
         }
-        while at < end && (text.byte(at) == '\r' || text.byte(at) == '\n') {
+        while !in_cjk && at < end && (text.byte(at) == '\r' || text.byte(at) == '\n') {
             at = at + 1
         }
         return at
@@ -589,10 +628,10 @@ priv fn advance_deepseek_v3(text: str, pos: u64, end: u64) -> u64 {
 pub fn advance_pretoken(scheme: PretokenizerType, text: str, pos: u64, end: u64) -> u64 {
     match scheme {
         .Gpt2 => advance_gpt2(text, pos, end),
-        .Gpt4 => advance_cl100k_family(text, pos, end, 3, true, false, false, false, true),
-        .Qwen2 => advance_cl100k_family(text, pos, end, 1, true, false, false, false, true),
-        .Qwen35 => advance_cl100k_family(text, pos, end, 1, true, false, true, false, true),
-        .Olmo3 => advance_cl100k_family(text, pos, end, 3, true, false, false, false, true),
+        .Gpt4 => advance_cl100k_family(text, pos, end, 3, true, false, false, false, true, false),
+        .Qwen2 => advance_cl100k_family(text, pos, end, 1, true, false, false, false, true, false),
+        .Qwen35 => advance_cl100k_family(text, pos, end, 1, true, false, true, false, true, false),
+        .Olmo3 => advance_cl100k_family(text, pos, end, 3, true, false, false, false, true, false),
         .DeepSeekV3 => advance_deepseek_v3(text, pos, end),
         .O200k => advance_o200k_family(text, pos, end, true, 3, false, true, false),
         .Nemotron => advance_o200k_family(text, pos, end, false, 1, false, true, false),
@@ -607,6 +646,20 @@ pub fn pretokenize_spans(scheme: PretokenizerType, text: str, start: u64, end: u
     let out: Vec<Span> = []
     let at = start
     while at < end {
+        if scheme == .NemotronRightAligned && is_digit_at(text, at) {
+            let run = scan_digit_run(text, at, end)
+            let rem = run.start % 3
+            let first = if rem == 0 { 3 } else { rem }
+            let next = scan_digits_n(text, at, run.end, first)
+            out.push(Span { start: at, end: next })
+            at = next
+            while at < run.end {
+                let g_end = scan_digits_n(text, at, run.end, 3)
+                out.push(Span { start: at, end: g_end })
+                at = g_end
+            }
+            continue
+        }
         let next = advance_pretoken(scheme, text, at, end)
         out.push(Span { start: at, end: next })
         at = next
