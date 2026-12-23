@@ -25,20 +25,28 @@ pub struct CacheHit {
     pub ext: u64,
 }
 
-pub fn pack_short_key(text: str, start: u64, end: u64) -> ShortKey {
+@inline(always)
+@overflow(wrap)
+pub fn pack_short_key_bytes(b: [u8], start: u64, end: u64) -> ShortKey {
     let n = end - start
     let lo: u64 = 0
     let hi: u64 = n << 56
     let i: u64 = 0
     while i < n && i < 8 {
-        lo = lo | (text.byte(start + i).to_u64() << (i * 8))
+        lo = lo | (b[start + i].to_u64() << (i * 8))
         i = i + 1
     }
     while i < n {
-        hi = hi | (text.byte(start + i).to_u64() << ((i - 8) * 8))
+        hi = hi | (b[start + i].to_u64() << ((i - 8) * 8))
         i = i + 1
     }
     ShortKey { lo, hi }
+}
+
+@inline(always)
+pub fn pack_short_key(text: str, start: u64, end: u64) -> ShortKey {
+    let b: [u8] = text
+    pack_short_key_bytes(b, start, end)
 }
 
 pub fn pack_inline_hit(tokens: Vec<u32>) -> CacheHit {
@@ -75,6 +83,8 @@ pub fn hit_token_count(hit: CacheHit) -> u64 {
     hit.ext >> 32
 }
 
+@inline(always)
+@overflow(wrap)
 pub fn append_hit_tokens(hit: CacheHit, arena: Vec<u32>, mut out: Vec<u32>) {
     let inline_n = (hit.val >> 60) & 7
     if inline_n > 0 {
@@ -97,6 +107,8 @@ pub fn append_hit_tokens(hit: CacheHit, arena: Vec<u32>, mut out: Vec<u32>) {
     }
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn hash_short_key(k: ShortKey, shift: u64) -> u64 {
     let mixed = (k.lo ^ k.hi.wrapping_mul(FIB_CACHE_MULT)).wrapping_mul(FIB_CACHE_MULT)
     mixed >> shift
@@ -148,6 +160,8 @@ pub fn ShortPretokenCache.clear(mut c: ShortPretokenCache) {
     c.generations = c.generations + 1
 }
 
+@inline(always)
+@overflow(wrap)
 pub fn ShortPretokenCache.lookup(c: ShortPretokenCache, key: ShortKey) -> Option<CacheHit> {
     let slot = hash_short_key(key, c.shift) & c.mask
     while true {

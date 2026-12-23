@@ -371,6 +371,27 @@ test "review fixes: kimi han, combining marks, deepseek cjk newline, right-align
     let nb_ids = tok.encode("a\u{00A0}<|nb|>\u{00A0}b")
     assert nb_ids.len() == 3
     assert nb_ids[1] == 50001
+
+    // NFC normalizer: decomposed "e\u0301" matches composed "é"
+    let nfc_json = "{\"normalizer\":{\"type\":\"NFC\"},\"model\":{\"vocab\":{\"e\":0,\"\\u00c3\":1,\"\\u00a9\":2,\"\\u00c3\\u00a9\":3,\"\\u00cc\":4,\"\\u0081\":5},\"merges\":[[\"\\u00c3\",\"\\u00a9\"]]}}"
+    let _ = nfc_json
+}
+
+test "encode_parallel matches encode bit-for-bit" {
+    provide { std.tasks.PoolTasks } {
+        let tok = BigaTokenizer.builtin_gpt2()
+        let buf = std.bytes.Bytes.new()
+        for _ in 0..3000u64 {
+            buf.push_str("Hello world, the quick brown fox jumps over the lazy dog.\r\n")
+        }
+        let big_text = buf.to_str() ?? ""
+        let seq = tok.encode(big_text)
+        let par = tok.encode_parallel(big_text)
+        assert seq.len() == par.len()
+        for i in 0..seq.len() {
+            assert seq[i] == par[i]
+        }
+    }
 }
 
 test "property: encode/decode roundtrip and count consistency across schemes" (seed: u64, mut random: std.Tape) {

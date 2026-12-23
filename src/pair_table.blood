@@ -34,6 +34,8 @@ priv fn pack_pair_slot(left: u32, right: u32, rank: u32) -> u64 {
     (l << 43) | (r << 22) | (m << 1) | 1
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn pair_hash(left: u32, right: u32, shift: u64) -> u64 {
     let key = (left.to_u64() << 32) | right.to_u64()
     (key.wrapping_mul(FIB_HASH_MULT)) >> shift
@@ -126,6 +128,8 @@ pub fn PairRankTable.build(rules: Vec<MergeRule>) -> PairRankTable {
     }
 }
 
+@inline(always)
+@overflow(wrap)
 pub fn PairRankTable.rank(table: PairRankTable, left: u32, right: u32) -> u32 {
     if left < 256 && right < 256 {
         return table.dense[left.to_u64() * 256 + right.to_u64()]
@@ -147,6 +151,8 @@ pub fn PairRankTable.rank(table: PairRankTable, left: u32, right: u32) -> u32 {
     NO_MERGE
 }
 
+@inline(always)
+@overflow(wrap)
 pub fn PairRankTable.merged_id(table: PairRankTable, rank: u32) -> u32 {
     if table.rank_to_merged.is_empty() {
         return rank

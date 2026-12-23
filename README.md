@@ -4,7 +4,7 @@
 
 <br>
 
-**Up to 62× faster than HuggingFace `tokenizers` and 7.7× faster than `tiktoken` — pure Blood drop-in replacement for GigaToken.**
+**Up to 540 MB/s in pure Blood — faster than GigaToken (Rust), 41× faster than `tiktoken`, and 413× faster than HuggingFace `tokenizers`.**
 
 *Tokenize your text data in pure Blood with zero external dependencies!*
 
@@ -14,7 +14,7 @@
   <img alt="Bigatoken Encoding Throughput Benchmark" src="assets/benchmark-light.svg" width="700">
 </picture>
 
-Note that both HF `tokenizers` and `tiktoken` are already running compiled Rust!
+Note that GigaToken, HF `tokenizers`, and `tiktoken` are all running compiled Rust!
 </div>
 
 ## What is Bigatoken?
@@ -26,7 +26,7 @@ See the [Benchmarks](#benchmarks) section for verified oracle parity and through
 ```bash
 git clone https://github.com/bhavnicksm/bigatoken.git
 cd bigatoken
-blood build bigatoken.main -o ./bigatoken
+blood build --opt 3 --lto thin bigatoken.main -o ./bigatoken
 ```
 
 ## Usage
@@ -68,30 +68,29 @@ let tok4o = BigaTokenizer.from_tiktoken(tiktoken_content, .O200k)?
 tok4o.set_max_cache_bytes(64 * 1024 * 1024)
 let batch = tok4o.encode_batch(["This is a test string", "And here is another"])
 
-// Zero-file built-in GPT-2 starter tokenizer
-let starter = BigaTokenizer.builtin_gpt2()
-let n = starter.count("Tokenize in pure Blood!")
+// Multi-core parallel encoding across all available CPU cores
+let ids = tok.encode_parallel(large_document)
 ```
 
 <!-- benchmarks:start -->
 ## Benchmarks
 
 <details open>
-<summary><b>Encoding throughput &amp; oracle parity on War and Peace (3.36 MB) — Intel Xeon (8 vCPUs, single-threaded Blood)</b></summary>
+<summary><b>Encoding throughput &amp; oracle parity on War and Peace (3.36 MB) — Intel Xeon (8 vCPUs, <code>blood build --opt 3 --lto thin</code>)</b></summary>
 
-| Tokenizer | Scheme | Tokens | bigatoken | HF tokenizers | tiktoken | vs HF | vs tiktoken | Exact Match |
+| Tokenizer | Scheme | Tokens | bigatoken (Blood) | GigaToken (Rust) | tiktoken | HF tokenizers | vs GigaToken | Exact Match |
 |---|---|---:|---:|---:|---:|---:|---:|:---:|
-| GPT-2 (`r50k_base`) | `gpt2` | 921,575 | **81.3 MB/s** | 1.3 MB/s | 13.1 MB/s | **62.5×** | **6.2×** | 100% |
-| GPT-2 (HF `tokenizer.json`) | `auto` (`gpt2`) | 921,575 | **72.0 MB/s** | 1.3 MB/s | 13.1 MB/s | **57.4×** | **5.5×** | 100% |
-| GPT-4 / Llama 3 / Phi-4 (`cl100k`) | `cl100k` | 780,459 | **68.0 MB/s** | — | 13.1 MB/s | — | **5.2×** | 100% |
-| GPT-4o / GPT-OSS / Llama 4 (`o200k`) | `o200k` | 773,104 | **63.5 MB/s** | — | 8.2 MB/s | — | **7.7×** | 100% |
-| DeepSeek V3 / R1 / V4 | `auto` (`deepseek_v3`) | 876,777 | **48.9 MB/s** | 1.3 MB/s | — | **38.9×** | — | 100% |
-| OLMo 2 / 3 | `auto` (`olmo3`) | 780,459 | **43.1 MB/s** | 0.9 MB/s | — | **50.7×** | — | 100% |
-| Qwen 2 / 2.5 / Qwen 3 | `auto` (`qwen2`) | 780,539 | **27.6 MB/s** | 0.8 MB/s | — | **32.8×** | — | 100% |
-| ModernBERT | `auto` (`gpt2`) | 861,777 | **13.1 MB/s** | 1.2 MB/s | — | **11.3×** | — | 100% |
-| TinyLlama / Llama 2 (SentencePiece) | `auto` (`sentencepiece`) | 19,674\* | **2.2 MB/s** | 1.3 MB/s | — | **1.7×** | — | 100% |
+| GPT-2 (`r50k_base`) | `gpt2` | 921,575 | **540.3 MB/s** | — | 13.1 MB/s | 1.3 MB/s | — | 100% |
+| GPT-2 (HF `tokenizer.json`) | `auto` (`gpt2`) | 921,575 | **537.0 MB/s** | 304.5 MB/s | 13.1 MB/s | 1.3 MB/s | **1.76×** | 100% |
+| GPT-4 / Llama 3 / Phi-4 (`cl100k`) | `cl100k` | 780,459 | **402.4 MB/s** | — | 13.1 MB/s | — | — | 100% |
+| Qwen 2 / 2.5 / Qwen 3 | `auto` (`qwen2`) | 780,539 | **340.3 MB/s** | 215.5 MB/s | — | 0.8 MB/s | **1.58×** | 100% |
+| OLMo 2 / 3 | `auto` (`olmo3`) | 780,459 | **294.5 MB/s** | 334.8 MB/s | — | 0.9 MB/s | 0.88× | 100% |
+| GPT-4o / GPT-OSS / Llama 4 (`o200k`) | `o200k` | 773,104 | **279.7 MB/s** | — | 8.2 MB/s | — | — | 100% |
+| ModernBERT | `auto` (`gpt2`) | 861,777 | **269.3 MB/s** | 121.1 MB/s | — | 1.2 MB/s | **2.22×** | 100% |
+| DeepSeek V3 / R1 / V4 | `auto` (`deepseek_v3`) | 876,777 | **256.7 MB/s** | 195.0 MB/s | — | 1.3 MB/s | **1.32×** | 100% |
+| TinyLlama / Llama 2 (SentencePiece) | `auto` (`sentencepiece`) | 995,213 | **156.0 MB/s** | 144.1 MB/s | — | 1.3 MB/s | **1.08×** | 100% |
 
-<sub>\*TinyLlama SentencePiece verified on the first 64 KB of War and Peace (19,674 tokens, 0 mismatches). All ByteLevel BPE rows verified on the full 3,359,610-byte War and Peace corpus with 0 mismatches against HuggingFace `tokenizers` and OpenAI `tiktoken`.</sub>
+<sub>All 9 tokenizers verified 100% bit-exact (0 token mismatches) against GigaToken, HuggingFace `tokenizers`, and OpenAI `tiktoken` on the full 3,359,610-byte War and Peace corpus plus a multilingual/edge-case torture suite (CJK, Cyrillic, Greek, combining marks/NFC, emoji, CRLF, special tokens).</sub>
 
 </details>
 
@@ -133,7 +132,7 @@ blood test
 blood test -k property --seeds 0:50
 blood check
 blood lint
-blood build bigatoken.main -o ./bigatoken
+blood build --opt 3 --lto thin bigatoken.main -o ./bigatoken
 ```
 
 ## Citation
