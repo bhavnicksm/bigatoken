@@ -1,4 +1,4 @@
-namespace bigatoken
+namespace bigatoken_cli
 
 @derive(cli.Command)
 pub struct CliOptions {
@@ -24,49 +24,6 @@ pub struct CliOptions {
     pub bench_iters: u64 = 0,
 }
 
-priv fn ends_with(s: str, suffix: str) -> bool {
-    if suffix.len() > s.len() {
-        return false
-    }
-    let off = s.len() - suffix.len()
-    for i in 0..suffix.len() {
-        if s.byte(off + i) != suffix.byte(i) {
-            return false
-        }
-    }
-    true
-}
-
-pub fn load_tokenizer(
-    scheme_name: str,
-    vocab_path: str,
-    vocab_content: str,
-) -> BigaTokenizer fails { Error } {
-    let is_auto = scheme_name == "auto" || scheme_name.is_empty()
-    if is_auto && !vocab_path.is_empty() && ends_with(vocab_path, ".json") {
-        return BigaTokenizer.from_hf_json_auto(vocab_content)?
-    }
-    let resolved_name = if is_auto { "gpt2" } else { scheme_name }
-    let scheme = match PretokenizerType.from_name(resolved_name) {
-        .Some(s) => s,
-        .None => match PretokenizerType.from_split_regex(resolved_name) {
-            .Some(s) => s,
-            .None => fail Error.Config {
-                message: "unknown scheme '$scheme_name' (expected: auto, gpt2, cl100k, qwen2, qwen35, olmo3, deepseek_v3, o200k, nemotron, nemotron_right_aligned, kimi, sentencepiece)",
-            },
-        },
-    }
-    if vocab_path.is_empty() {
-        let tok = BigaTokenizer.builtin_gpt2()
-        tok.scheme = scheme
-        return tok
-    }
-    if ends_with(vocab_path, ".json") {
-        return BigaTokenizer.from_hf_json(vocab_content, scheme)?
-    }
-    BigaTokenizer.from_tiktoken(vocab_content, scheme)?
-}
-
 priv fn read_input(file: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     if !file.is_empty() {
         return std.sys.Fs.read_text(file)?
@@ -76,20 +33,19 @@ priv fn read_input(file: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails {
     buf.to_str()?
 }
 
-priv fn run_cli() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, cli.Usage, Error, std.json.Bad } {
-    let opts = cli.try_parse_env_as<CliOptions>("bigatoken", "0.1.0")?
+priv fn run_cli() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, cli.Usage, bigatoken.Error, std.json.Bad } {
+    let opts = cli.try_parse_env_as<CliOptions>("bigatoken", "0.1.1")?
     let text = read_input(opts.file)?
     let vocab_content = if !opts.vocab.is_empty() {
         std.sys.Fs.read_text(opts.vocab)?
     } else {
         ""
     }
-    let tok = load_tokenizer(opts.scheme, opts.vocab, vocab_content)?
+    let tok = bigatoken.load_tokenizer(opts.scheme, opts.vocab, vocab_content)?
     if opts.max_cache_mb > 0 {
         tok.set_max_cache_bytes(opts.max_cache_mb * 1024 * 1024)
     }
     if opts.bench_iters > 0 {
-        // Warmup 1 pass
         let _ = tok.encode_parallel(text)
         let t0 = std.perf.now_ns()
         let total_tokens: u64 = 0
@@ -103,7 +59,7 @@ priv fn run_cli() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Task
         return
     }
     if opts.pretokenize {
-        let spans = pretokenize_spans(tok.scheme, text, 0, text.len())
+        let spans = bigatoken.pretokenize_spans(tok.scheme, text, 0, text.len())
         let pieces: Vec<str> = Vec.with_capacity(spans.len())
         for i in 0..spans.len() {
             pieces.push(text[spans[i].start..spans[i].end].clone())
@@ -188,15 +144,15 @@ pub fn main() -> u8 {
                 let _ = std.sys.Stdio.eprintln(message)
                 2
             }
-            Error.Vocab { message } => {
+            bigatoken.Error.Vocab { message } => {
                 let _ = std.sys.Stdio.eprintln("bigatoken: vocab error: $message")
                 2
             }
-            Error.Decode { message } => {
+            bigatoken.Error.Decode { message } => {
                 let _ = std.sys.Stdio.eprintln("bigatoken: decode error: $message")
                 2
             }
-            Error.Config { message } => {
+            bigatoken.Error.Config { message } => {
                 let _ = std.sys.Stdio.eprintln("bigatoken: config error: $message")
                 2
             }

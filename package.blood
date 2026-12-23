@@ -1,5 +1,4 @@
 Package {
     name: "bigatoken"
-    version: "0.1.0"
-    entry: "bigatoken.main"
+    version: "0.1.1"
 }

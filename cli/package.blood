@@ -1,0 +1,8 @@
+Package {
+    name: "bigatoken_cli"
+    version: "0.1.1"
+    entry: "bigatoken_cli.main"
+    deps: [
+        Dep { name: "bigatoken", source: .Path { path: ".." }, caps: [.Scheduler] }
+    ]
+}
