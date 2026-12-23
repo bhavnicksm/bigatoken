@@ -50,7 +50,9 @@ pub fn load_tokenizer(
         },
     }
     if vocab_path.is_empty() {
-        return BigaTokenizer.builtin_gpt2()
+        let tok = BigaTokenizer.builtin_gpt2()
+        tok.scheme = scheme
+        return tok
     }
     if ends_with(vocab_path, ".json") {
         return BigaTokenizer.from_hf_json(vocab_content, scheme)?
