@@ -1,0 +1,610 @@
+namespace bigatoken
+
+// BigaTokenizer: GigaToken's byte-level BPE tokenizer rewritten in Blood.
+// Supports:
+// - r50k/gpt2, cl100k/gpt4, qwen2, o200k pretokenizers
+// - Hybrid PairRankTable (dense 256x256 + packed-u64 Fibonacci hash table)
+// - Dual-path BPE merge (inline array scan <= 32, min-heap + DLL > 32)
+// - 15-byte ShortPretokenCache with inline up-to-4-token values + CacheBudget
+// - Added/special token atomic matching before pretokenization
+// - .tiktoken and HuggingFace tokenizer.json loaders + built-in GPT-2 starter
+
+pub struct BigaTokenizer {
+    pub scheme: PretokenizerType,
+    table: PairRankTable,
+    byte_to_id: Vec<u32>,
+    vocab_bytes: Vec<Vec<u8>>,
+    token_arena: Vec<u32>,
+    short_cache: ShortPretokenCache,
+    long_cache: Map<str, Span>,
+    scratch: MergeScratch,
+    symbol_scratch: Vec<u32>,
+    added_tokens: Vec<AddedTokenDef>,
+}
+
+priv fn make_byte_key(bs: Vec<u8>) -> str {
+    std.enc.base64_str(bs, .Standard)
+}
+
+priv fn encode_pretoken_uncached(
+    mut tok: BigaTokenizer,
+    text: str,
+    start: u64,
+    end: u64,
+) -> CacheHit {
+    tok.symbol_scratch.clear()
+    for i in start..end {
+        let b = text.byte(i).to_u64()
+        tok.symbol_scratch.push(tok.byte_to_id[b])
+    }
+    bpe_merge(tok.table, mut tok.symbol_scratch, mut tok.scratch)
+    let len = tok.symbol_scratch.len()
+    if len <= 4 {
+        return pack_inline_hit(tok.symbol_scratch)
+    }
+    let offset = tok.token_arena.len()
+    for i in 0..len {
+        tok.token_arena.push(tok.symbol_scratch[i])
+    }
+    pack_arena_hit(offset.to_u32(), len.to_u32())
+}
+
+priv fn encode_pretoken_hit(
+    mut tok: BigaTokenizer,
+    text: str,
+    start: u64,
+    end: u64,
+) -> CacheHit {
+    let byte_len = end - start
+    if byte_len <= 15 {
+        let key = pack_short_key(text, start, end)
+        if tok.short_cache.lookup(key) is .Some(hit) {
+            return hit
+        }
+        let hit = encode_pretoken_uncached(mut tok, text, start, end)
+        let wiped = tok.short_cache.insert(key, hit)
+        if wiped {
+            tok.token_arena.clear()
+            tok.long_cache = Map.new()
+            // Re-encode spilled entry if it pointed into the wiped arena
+            if ((hit.val >> 60) & 7) == 0 {
+                let fresh = encode_pretoken_uncached(mut tok, text, start, end)
+                let _ = tok.short_cache.insert(key, fresh)
+                return fresh
+            }
+        }
+        return hit
+    }
+    let slice = text[start..end].clone()
+    if tok.long_cache.lookup(slice) is .Some(span) {
+        return pack_arena_hit(span.start.to_u32(), span.end.to_u32())
+    }
+    let hit = encode_pretoken_uncached(mut tok, text, start, end)
+    let inline_n = (hit.val >> 60) & 7
+    if inline_n > 0 {
+        let offset = tok.token_arena.len()
+        for i in 0..tok.symbol_scratch.len() {
+            tok.token_arena.push(tok.symbol_scratch[i])
+        }
+        tok.long_cache.insert(move slice, Span { start: offset, end: inline_n })
+    } else {
+        let offset = hit.ext & 4294967295
+        let len = hit.ext >> 32
+        tok.long_cache.insert(move slice, Span { start: offset, end: len })
+    }
+    hit
+}
+
+priv fn match_added_at(added: Vec<AddedTokenDef>, text: str, at: u64, end: u64) -> Option<Span> {
+    // Leftmost-longest match among registered added tokens at `at`.
+    // Returns Span { start: added_index, end: match_end }.
+    let best_idx: u64 = 0
+    let best_len: u64 = 0
+    for i in 0..added.len() {
+        let pat = added[i].content
+        let plen = pat.len()
+        if plen > best_len && at + plen <= end {
+            let ok = for j in 0..plen {
+                if text.byte(at + j) != pat.byte(j) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok {
+                best_idx = i
+                best_len = plen
+            }
+        }
+    }
+    if best_len > 0 {
+        return .Some(Span { start: best_idx, end: at + best_len })
+    }
+    .None
+}
+
+priv fn encode_segment(
+    mut tok: BigaTokenizer,
+    text: str,
+    start: u64,
+    end: u64,
+    mut out: Vec<u32>,
+) {
+    let at = start
+    while at < end {
+        let next = advance_pretoken(tok.scheme, text, at, end)
+        let hit = encode_pretoken_hit(mut tok, text, at, next)
+        append_hit_tokens(hit, tok.token_arena, mut out)
+        at = next
+    }
+}
+
+pub fn BigaTokenizer.encode_range(
+    mut tok: BigaTokenizer,
+    text: str,
+    start: u64,
+    end: u64,
+) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity((end - start) / 3 + 4)
+    if tok.added_tokens.is_empty() {
+        encode_segment(mut tok, text, start, end, mut out)
+        return out
+    }
+    let seg_start = start
+    let at = start
+    while at < end {
+        if match_added_at(tok.added_tokens, text, at, end) is .Some(m) {
+            if at > seg_start {
+                encode_segment(mut tok, text, seg_start, at, mut out)
+            }
+            out.push(tok.added_tokens[m.start].id)
+            at = m.end
+            seg_start = at
+        } else {
+            at = at + 1
+        }
+    }
+    if seg_start < end {
+        encode_segment(mut tok, text, seg_start, end, mut out)
+    }
+    out
+}
+
+pub fn BigaTokenizer.encode(mut tok: BigaTokenizer, text: str) -> Vec<u32> {
+    tok.encode_range(text, 0, text.len())
+}
+
+pub fn BigaTokenizer.encode_batch(mut tok: BigaTokenizer, texts: Vec<str>) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = Vec.with_capacity(texts.len())
+    for i in 0..texts.len() {
+        out.push(tok.encode(texts[i]))
+    }
+    out
+}
+
+pub fn BigaTokenizer.count(mut tok: BigaTokenizer, text: str) -> u64 {
+    if !tok.added_tokens.is_empty() {
+        return tok.encode(text).len()
+    }
+    let total: u64 = 0
+    let at: u64 = 0
+    let end = text.len()
+    while at < end {
+        let next = advance_pretoken(tok.scheme, text, at, end)
+        let hit = encode_pretoken_hit(mut tok, text, at, next)
+        total = total + hit_token_count(hit)
+        at = next
+    }
+    total
+}
+
+pub fn BigaTokenizer.decode_bytes(tok: BigaTokenizer, ids: Vec<u32>) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.with_capacity(ids.len() * 4)
+    for i in 0..ids.len() {
+        let id = ids[i].to_u64()
+        if id >= tok.vocab_bytes.len() {
+            fail Error.Decode { message: "token id out of vocabulary range" }
+        }
+        let bs = tok.vocab_bytes[id]
+        for j in 0..bs.len() {
+            out.push(bs[j])
+        }
+    }
+    out
+}
+
+pub fn BigaTokenizer.decode(tok: BigaTokenizer, ids: Vec<u32>) -> str fails { Error } {
+    let bs = tok.decode_bytes(ids)?
+    try {
+        std.text.from_utf8(bs)?
+    } catch {
+        std.Malformed { .. } => fail Error.Decode { message: "decoded bytes are not valid UTF-8" },
+    }
+}
+
+pub fn BigaTokenizer.add_special_token(mut tok: BigaTokenizer, content: str, id: u32) {
+    let bs: Vec<u8> = Vec.with_capacity(content.len())
+    for i in 0..content.len() {
+        bs.push(content.byte(i))
+    }
+    while tok.vocab_bytes.len() <= id.to_u64() {
+        tok.vocab_bytes.push([])
+    }
+    tok.vocab_bytes[id.to_u64()] = move bs
+    tok.added_tokens.push(AddedTokenDef {
+        content: content.clone(),
+        id,
+        special: true,
+    })
+}
+
+pub fn BigaTokenizer.set_max_cache_bytes(mut tok: BigaTokenizer, max_bytes: u64) {
+    // Each ShortPretokenCache slot uses 32 bytes (4 x u64).
+    let target = max_bytes / 32
+    let slots: u64 = 16
+    while slots * 2 <= target {
+        slots = slots * 2
+    }
+    tok.short_cache.max_slots = slots
+}
+
+pub fn BigaTokenizer.clear_cache(mut tok: BigaTokenizer) {
+    tok.short_cache.clear()
+    tok.token_arena.clear()
+    tok.long_cache = Map.new()
+}
+
+pub fn BigaTokenizer.cache_entries(tok: BigaTokenizer) -> u64 {
+    tok.short_cache.count
+}
+
+pub fn BigaTokenizer.cache_generations(tok: BigaTokenizer) -> u64 {
+    tok.short_cache.generations
+}
+
+pub fn BigaTokenizer.vocab_size(tok: BigaTokenizer) -> u64 {
+    tok.vocab_bytes.len()
+}
+
+// ---------------------------------------------------------------------------
+// Shared vocab -> BigaTokenizer builder
+// ---------------------------------------------------------------------------
+
+priv fn build_from_vocab_entries(
+    entries_bytes: Vec<Vec<u8>>,
+    entries_rank: Vec<u32>,
+    max_rank: u64,
+    scheme: PretokenizerType,
+    move added: Vec<AddedTokenDef>,
+) -> BigaTokenizer fails { Error } {
+    if entries_bytes.is_empty() {
+        fail Error.Vocab { message: "empty vocabulary" }
+    }
+    let vocab_len = max_rank + 1
+    let vocab_bytes: Vec<Vec<u8>> = Vec.with_capacity(vocab_len)
+    for _ in 0..vocab_len {
+        vocab_bytes.push([])
+    }
+    let byte_to_id: Vec<u32> = Vec.with_capacity(256)
+    for _ in 0..256 {
+        byte_to_id.push(NO_MERGE)
+    }
+    let vocab_inv: Map<str, u32> = Map.new()
+    for i in 0..entries_bytes.len() {
+        let bs = entries_bytes[i].clone()
+        let r = entries_rank[i]
+        if bs.len() == 1 && byte_to_id[bs[0].to_u64()] == NO_MERGE {
+            byte_to_id[bs[0].to_u64()] = r
+        }
+        let k = make_byte_key(bs)
+        vocab_inv.insert(move k, r)
+        vocab_bytes[r.to_u64()] = move bs
+    }
+    for b in 0..256u64 {
+        if byte_to_id[b] == NO_MERGE {
+            fail Error.Vocab { message: "vocabulary is missing a single-byte token" }
+        }
+    }
+    let rules: Vec<MergeRule> = []
+    for id in 0..vocab_len {
+        let bs = vocab_bytes[id]
+        if bs.len() < 2 {
+            continue
+        }
+        for split in 1..bs.len() {
+            let left_bs = bs.slice(0, split)
+            let right_bs = bs.slice(split, bs.len())
+            let lk = make_byte_key(left_bs)
+            let rk = make_byte_key(right_bs)
+            if vocab_inv.lookup(lk) is .Some(lid) && vocab_inv.lookup(rk) is .Some(rid) {
+                if lid.to_u64() < id && rid.to_u64() < id {
+                    rules.push(MergeRule {
+                        left: lid,
+                        right: rid,
+                        merged: id.to_u32(),
+                    })
+                }
+            }
+        }
+    }
+    let table = PairRankTable.build(rules)
+    let tok = BigaTokenizer {
+        scheme,
+        table: move table,
+        byte_to_id: move byte_to_id,
+        vocab_bytes: move vocab_bytes,
+        token_arena: [],
+        short_cache: ShortPretokenCache.new(10),
+        long_cache: Map.new(),
+        scratch: MergeScratch.new(),
+        symbol_scratch: [],
+        added_tokens: [],
+    }
+    for i in 0..added.len() {
+        tok.add_special_token(added[i].content, added[i].id)
+    }
+    tok
+}
+
+// ---------------------------------------------------------------------------
+// .tiktoken loader (`<base64> <rank>` per line)
+// ---------------------------------------------------------------------------
+
+priv fn parse_u32_ascii(s: str) -> u32 fails { Error } {
+    if s.is_empty() {
+        fail Error.Vocab { message: "missing rank integer in tiktoken line" }
+    }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            fail Error.Vocab { message: "invalid rank integer in tiktoken line" }
+        }
+        acc = acc * 10 + (b - '0').to_u64()
+        if acc >= 4294967295 {
+            fail Error.Vocab { message: "rank overflows u32" }
+        }
+    }
+    acc.to_u32()
+}
+
+pub fn BigaTokenizer.from_tiktoken(
+    content: str,
+    scheme: PretokenizerType,
+) -> BigaTokenizer fails { Error } {
+    let entries_bytes: Vec<Vec<u8>> = []
+    let entries_rank: Vec<u32> = []
+    let max_rank: u64 = 0
+    let pos: u64 = 0
+    let n = content.len()
+    while pos < n {
+        let line_end = pos
+        while line_end < n && content.byte(line_end) != '\n' {
+            line_end = line_end + 1
+        }
+        let trim_end = line_end
+        if trim_end > pos && content.byte(trim_end - 1) == '\r' {
+            trim_end = trim_end - 1
+        }
+        if trim_end > pos {
+            let sp = pos
+            while sp < trim_end && content.byte(sp) != ' ' {
+                sp = sp + 1
+            }
+            if sp == trim_end {
+                fail Error.Vocab { message: "malformed tiktoken line (missing space)" }
+            }
+            let b64 = content[pos..sp]
+            let rank_str = content[(sp + 1)..trim_end]
+            let raw = try {
+                std.enc.base64_decode_vec(b64, .Standard)?
+            } catch {
+                std.Malformed { .. } => fail Error.Vocab { message: "invalid base64 in tiktoken line" },
+            }
+            let rank = parse_u32_ascii(rank_str)?
+            if rank.to_u64() > max_rank {
+                max_rank = rank.to_u64()
+            }
+            entries_bytes.push(move raw)
+            entries_rank.push(rank)
+        }
+        pos = if line_end < n { line_end + 1 } else { n }
+    }
+    build_from_vocab_entries(entries_bytes, entries_rank, max_rank, scheme, [])?
+}
+
+// ---------------------------------------------------------------------------
+// HuggingFace tokenizer.json loader (GPT-2 byte-to-unicode + vocab + added_tokens)
+// ---------------------------------------------------------------------------
+
+priv fn build_gpt2_unicode_to_byte() -> Vec<u16> {
+    // Maps Unicode scalar value cp (0..324) -> original byte (0..255), or 512 if unused.
+    let map: Vec<u16> = Vec.with_capacity(324)
+    for _ in 0..324u64 {
+        map.push(512)
+    }
+    let direct: Vec<u8> = []
+    for b in 33..=126u64 {
+        direct.push(b.to_u8())
+        map[b] = b.to_u16()
+    }
+    for b in 161..=172u64 {
+        direct.push(b.to_u8())
+        map[b] = b.to_u16()
+    }
+    for b in 174..=255u64 {
+        direct.push(b.to_u8())
+        map[b] = b.to_u16()
+    }
+    let next_cp: u64 = 256
+    for b in 0..256u64 {
+        if map[b] == 512 {
+            map[next_cp] = b.to_u16()
+            next_cp = next_cp + 1
+        }
+    }
+    map
+}
+
+priv fn decode_gpt2_token_str(s: str, u2b: Vec<u16>) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let cp = d.c.to_u64()
+        if cp >= u2b.len() || u2b[cp] == 512 {
+            return .None
+        }
+        out.push(u2b[cp].to_u8())
+        at = at + d.len
+    }
+    .Some(move out)
+}
+
+@derive(std.Json)
+priv struct HfAddedToken {
+    id: u32,
+    content: str,
+    special: bool = false,
+}
+
+@derive(std.Json)
+priv struct HfModel {
+    vocab: Map<str, u32>,
+}
+
+@derive(std.Json)
+priv struct HfTokenizerJson {
+    added_tokens: Vec<HfAddedToken> = [],
+    model: HfModel,
+}
+
+pub fn BigaTokenizer.from_hf_json(
+    content: str,
+    scheme: PretokenizerType,
+) -> BigaTokenizer fails { Error } {
+    let parsed = try {
+        std.json.decode<HfTokenizerJson>(content)?
+    } catch {
+        std.json.Bad { .. } => fail Error.Vocab { message: "failed to parse HuggingFace tokenizer.json" },
+    }
+    let u2b = build_gpt2_unicode_to_byte()
+    let entries_bytes: Vec<Vec<u8>> = []
+    let entries_rank: Vec<u32> = []
+    let max_rank: u64 = 0
+    let added: Vec<AddedTokenDef> = []
+    let added_ids: Map<u32, bool> = Map.new()
+    for i in 0..parsed.added_tokens.len() {
+        let atok = parsed.added_tokens[i]
+        added_ids.insert(atok.id, true)
+        added.push(AddedTokenDef {
+            content: atok.content.clone(),
+            id: atok.id,
+            special: atok.special,
+        })
+    }
+    let keys = parsed.model.vocab.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if parsed.model.vocab.lookup(k) is .Some(id) {
+            if added_ids.lookup(id) is .Some(_) {
+                continue
+            }
+            if decode_gpt2_token_str(k, u2b) is .Some(raw) {
+                if id.to_u64() > max_rank {
+                    max_rank = id.to_u64()
+                }
+                entries_bytes.push(move raw)
+                entries_rank.push(id)
+            }
+        }
+    }
+    build_from_vocab_entries(entries_bytes, entries_rank, max_rank, scheme, move added)?
+}
+
+// ---------------------------------------------------------------------------
+// Built-in GPT-2 starter vocabulary (zero external files required)
+// ---------------------------------------------------------------------------
+
+priv fn str_to_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+pub fn BigaTokenizer.builtin_gpt2() -> BigaTokenizer {
+    let merges: Vec<Vec<str>> = [
+        [" ", "t"], [" ", "a"], ["h", "e"], ["i", "n"], ["r", "e"], ["o", "n"],
+        [" t", "he"], ["e", "r"], [" ", "s"], ["a", "t"], [" ", "w"], [" ", "o"],
+        ["e", "n"], [" ", "c"], ["i", "t"], ["i", "s"], ["a", "n"], ["o", "r"],
+        ["e", "s"], [" ", "b"], ["e", "d"], [" ", "f"], ["in", "g"], [" ", "p"],
+        ["o", "u"], ["a", "l"], ["a", "r"], [" t", "o"], [" ", "m"], [" o", "f"],
+        [" ", "d"], [" ", "h"], ["an", "d"], [" ", "and"], ["i", "c"], ["a", "s"],
+        ["l", "e"], [" t", "h"], ["i", "on"], ["o", "m"], ["l", "l"], ["en", "t"],
+        [" ", "n"], [" ", "l"], ["s", "t"], [" ", "in"], ["v", "e"], [" ", "i"],
+        ["r", "o"], ["l", "y"], [" ", "g"], [" ", "e"], ["o", "t"], ["c", "o"],
+        [" ", "r"], ["u", "t"], ["t", "ion"], [" ", "is"], [" f", "or"], [" ", "u"],
+        [" th", "at"], [" w", "it"], [" wit", "h"], [" o", "n"], [" a", "s"],
+        [" ", "y"], ["i", "l"], ["a", "c"], ["c", "h"], ["u", "r"], ["s", "e"],
+        [" b", "e"], [" a", "t"], [" b", "y"], [" f", "ro"], [" fro", "m"],
+        [" o", "r"], [" a", "n"], [" th", "is"], [" a", "re"], [" w", "as"],
+        [" h", "a"], [" ha", "ve"], [" n", "ot"], [" y", "ou"], [" w", "e"],
+        [" c", "an"], [" w", "il"], [" wil", "l"], [" ", "v"], [" ", "k"],
+        ["m", "ent"], ["n", "es"], ["nes", "s"], ["a", "b"], ["ab", "le"],
+        ["'", "s"], ["'", "t"], ["'", "re"], ["'", "ve"], ["'", "ll"],
+        ["\n", "\n"], [" ", " "], ["  ", "  "], ["\r", "\n"],
+        ["he", "l"], ["hel", "l"], ["hell", "o"], [" ", "hello"],
+        ["w", "or"], ["wor", "l"], ["worl", "d"], [" ", "world"],
+        ["t", "o"], ["to", "k"], ["tok", "en"], [" ", "token"],
+    ]
+    let vocab_bytes: Vec<Vec<u8>> = Vec.with_capacity(256 + merges.len())
+    let byte_to_id: Vec<u32> = Vec.with_capacity(256)
+    let vocab_inv: Map<str, u32> = Map.new()
+    for b in 0..256u64 {
+        let one: Vec<u8> = [b.to_u8()]
+        let k = make_byte_key(one)
+        vocab_inv.insert(move k, b.to_u32())
+        vocab_bytes.push(move one)
+        byte_to_id.push(b.to_u32())
+    }
+    let rules: Vec<MergeRule> = []
+    for i in 0..merges.len() {
+        let lbs = str_to_bytes(merges[i][0])
+        let rbs = str_to_bytes(merges[i][1])
+        let lk = make_byte_key(lbs)
+        let rk = make_byte_key(rbs)
+        if vocab_inv.lookup(lk) is .Some(lid) && vocab_inv.lookup(rk) is .Some(rid) {
+            let merged_bs: Vec<u8> = Vec.with_capacity(lbs.len() + rbs.len())
+            for j in 0..lbs.len() {
+                merged_bs.push(lbs[j])
+            }
+            for j in 0..rbs.len() {
+                merged_bs.push(rbs[j])
+            }
+            let mk = make_byte_key(merged_bs)
+            if vocab_inv.lookup(mk) is .None {
+                let id = vocab_bytes.len().to_u32()
+                vocab_inv.insert(move mk, id)
+                vocab_bytes.push(move merged_bs)
+                rules.push(MergeRule { left: lid, right: rid, merged: id })
+            }
+        }
+    }
+    let table = PairRankTable.build(rules)
+    let tok = BigaTokenizer {
+        scheme: .Gpt2,
+        table: move table,
+        byte_to_id: move byte_to_id,
+        vocab_bytes: move vocab_bytes,
+        token_arena: [],
+        short_cache: ShortPretokenCache.new(10),
+        long_cache: Map.new(),
+        scratch: MergeScratch.new(),
+        symbol_scratch: [],
+        added_tokens: [],
+    }
+    tok.add_special_token("<|endoftext|>", tok.vocab_size().to_u32())
+    tok
+}

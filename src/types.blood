@@ -1,0 +1,65 @@
+namespace bigatoken
+
+pub const NO_MERGE: u32 = 4294967295
+
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PretokenizerType {
+    Gpt2,
+    Gpt4,
+    Qwen2,
+    O200k,
+}
+
+pub fn PretokenizerType.from_name(name: str) -> Option<PretokenizerType> {
+    if name == "gpt2" || name == "r50k" || name == "p50k" {
+        return .Some(.Gpt2)
+    }
+    if name == "gpt4" || name == "cl100k" {
+        return .Some(.Gpt4)
+    }
+    if name == "qwen2" || name == "qwen3" {
+        return .Some(.Qwen2)
+    }
+    if name == "o200k" || name == "gpt4o" {
+        return .Some(.O200k)
+    }
+    .None
+}
+
+pub fn PretokenizerType.from_split_regex(pattern: str) -> Option<PretokenizerType> {
+    if pattern == "'(?:[sdmt]|ll|ve|re)| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+"
+        || pattern == "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+"
+    {
+        return .Some(.Gpt2)
+    }
+    if pattern == "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]|\\s+(?!\\S)|\\s+"
+        || pattern == "'(?i:[sdmt]|ll|ve|re)|[^\\r\\n\\p{L}\\p{N}]?+\\p{L}++|\\p{N}{1,3}+| ?[^\\s\\p{L}\\p{N}]++[\\r\\n]*+|\\s++$|\\s*[\\r\\n]|\\s+(?!\\S)|\\s+"
+    {
+        return .Some(.Gpt4)
+    }
+    if pattern == "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" {
+        return .Some(.Qwen2)
+    }
+    if pattern == "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" {
+        return .Some(.O200k)
+    }
+    .None
+}
+
+pub struct AddedTokenDef {
+    pub content: str,
+    pub id: u32,
+    pub special: bool,
+}
+
+pub enum Error {
+    Vocab { message: str },
+    Decode { message: str },
+    Config { message: str },
+}

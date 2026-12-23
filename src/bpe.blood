@@ -1,0 +1,203 @@
+namespace bigatoken
+
+// Dual-path BPE merge engine (ported from GigaToken):
+// - Short pretokens (len <= 32, ~99.9% of inputs): inline array scan + shift.
+// - Long pretokens (len > 32): O(n log n) doubly-linked list over u32 indices
+//   + binary min-heap of packed `(merged_id << 32) | pos` entries with reusable
+//   MergeScratch (zero per-pretoken allocations).
+
+priv const SMALL_MERGE_MAX: u64 = 32
+
+pub struct MergeScratch {
+    next: Vec<u32>,
+    prev: Vec<u32>,
+    heap: Vec<u64>,
+}
+
+pub fn MergeScratch.new() -> MergeScratch {
+    MergeScratch {
+        next: [],
+        prev: [],
+        heap: [],
+    }
+}
+
+priv fn heap_push(mut h: Vec<u64>, val: u64) {
+    h.push(val)
+    let i = h.len() - 1
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if h[i] < h[parent] {
+            let tmp = h[parent]
+            h[parent] = h[i]
+            h[i] = tmp
+            i = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_pop(mut h: Vec<u64>) -> Option<u64> {
+    if h.is_empty() {
+        return .None
+    }
+    let top = h[0]
+    let last = h.pop() catch { NotFound { .. } => 0 }
+    if !h.is_empty() {
+        h[0] = last
+        let n = h.len()
+        let i: u64 = 0
+        while true {
+            let l = i * 2 + 1
+            let r = l + 1
+            let smallest = i
+            if l < n && h[l] < h[smallest] {
+                smallest = l
+            }
+            if r < n && h[r] < h[smallest] {
+                smallest = r
+            }
+            if smallest == i {
+                break
+            }
+            let tmp = h[i]
+            h[i] = h[smallest]
+            h[smallest] = tmp
+            i = smallest
+        }
+    }
+    .Some(top)
+}
+
+pub fn bpe_merge_small(table: PairRankTable, mut symbols: Vec<u32>) {
+    let n = symbols.len()
+    if n < 2 {
+        return
+    }
+    let ranks: Vec<u32> = Vec.with_capacity(n - 1)
+    for i in 0..(n - 1) {
+        ranks.push(table.rank(symbols[i], symbols[i + 1]))
+    }
+    let cur_len = n
+    while cur_len >= 2 {
+        let best_rank = NO_MERGE
+        let best_pos: u64 = 0
+        for i in 0..(cur_len - 1) {
+            if ranks[i] < best_rank {
+                best_rank = ranks[i]
+                best_pos = i
+            }
+        }
+        if best_rank == NO_MERGE {
+            break
+        }
+        symbols[best_pos] = best_rank
+        let k = best_pos + 1
+        while k + 1 < cur_len {
+            symbols[k] = symbols[k + 1]
+            if k + 2 < cur_len {
+                ranks[k] = ranks[k + 1]
+            }
+            k = k + 1
+        }
+        cur_len = cur_len - 1
+        if best_pos > 0 {
+            ranks[best_pos - 1] = table.rank(symbols[best_pos - 1], symbols[best_pos])
+        }
+        if best_pos + 1 < cur_len {
+            ranks[best_pos] = table.rank(symbols[best_pos], symbols[best_pos + 1])
+        }
+    }
+    while symbols.len() > cur_len {
+        let _ = symbols.pop() catch { NotFound { .. } => 0 }
+    }
+}
+
+pub fn bpe_merge_heap(table: PairRankTable, mut symbols: Vec<u32>, mut scratch: MergeScratch) {
+    let n = symbols.len()
+    if n < 2 {
+        return
+    }
+    scratch.next.clear()
+    scratch.prev.clear()
+    scratch.heap.clear()
+    for i in 0..n {
+        if i + 1 < n {
+            scratch.next.push((i + 1).to_u32())
+        } else {
+            scratch.next.push(NO_MERGE)
+        }
+        if i == 0 {
+            scratch.prev.push(NO_MERGE)
+        } else {
+            scratch.prev.push((i - 1).to_u32())
+        }
+    }
+    for i in 0..(n - 1) {
+        let m = table.rank(symbols[i], symbols[i + 1])
+        if m != NO_MERGE {
+            heap_push(mut scratch.heap, (m.to_u64() << 32) | i)
+        }
+    }
+    while true {
+        let popped = heap_pop(mut scratch.heap)
+        let .Some(entry) = popped else {
+            break
+        }
+        let pos = entry & 4294967295
+        let expected = (entry >> 32).to_u32()
+        let right_u32 = scratch.next[pos]
+        if right_u32 == NO_MERGE {
+            continue
+        }
+        let right = right_u32.to_u64()
+        let merged = table.rank(symbols[pos], symbols[right])
+        if merged == expected {
+            symbols[pos] = merged
+            let rr = scratch.next[right]
+            scratch.next[pos] = rr
+            if rr != NO_MERGE {
+                scratch.prev[rr.to_u64()] = pos.to_u32()
+            }
+            scratch.next[right] = NO_MERGE
+
+            let left = scratch.prev[pos]
+            if left != NO_MERGE {
+                let lm = table.rank(symbols[left.to_u64()], symbols[pos])
+                if lm != NO_MERGE {
+                    heap_push(mut scratch.heap, (lm.to_u64() << 32) | left.to_u64())
+                }
+            }
+            let nr = scratch.next[pos]
+            if nr != NO_MERGE {
+                let rm = table.rank(symbols[pos], symbols[nr.to_u64()])
+                if rm != NO_MERGE {
+                    heap_push(mut scratch.heap, (rm.to_u64() << 32) | pos)
+                }
+            }
+        }
+    }
+    let write: u64 = 0
+    let idx: u64 = 0
+    while true {
+        symbols[write] = symbols[idx]
+        write = write + 1
+        let nxt = scratch.next[idx]
+        if nxt == NO_MERGE {
+            break
+        }
+        idx = nxt.to_u64()
+    }
+    while symbols.len() > write {
+        let _ = symbols.pop() catch { NotFound { .. } => 0 }
+    }
+}
+
+pub fn bpe_merge(table: PairRankTable, mut symbols: Vec<u32>, mut scratch: MergeScratch) {
+    if symbols.len() <= SMALL_MERGE_MAX {
+        bpe_merge_small(table, mut symbols)
+    } else {
+        bpe_merge_heap(table, mut symbols, mut scratch)
+    }
+}
