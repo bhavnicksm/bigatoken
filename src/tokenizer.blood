@@ -14,9 +14,11 @@ pub struct BigaTokenizer {
     table: PairRankTable,
     byte_to_id: Vec<u32>,
     vocab_bytes: Vec<Vec<u8>>,
+    vocab_defined: Vec<bool>,
     token_arena: Vec<u32>,
     short_cache: ShortPretokenCache,
     long_cache: Map<str, Span>,
+    max_long_entries: u64,
     scratch: MergeScratch,
     symbol_scratch: Vec<u32>,
     added_tokens: Vec<AddedTokenDef>,
@@ -78,6 +80,12 @@ priv fn encode_pretoken_hit(
     let slice = text[start..end].clone()
     if tok.long_cache.lookup(slice) is .Some(span) {
         return pack_arena_hit(span.start.to_u32(), span.end.to_u32())
+    }
+    if tok.max_long_entries > 0
+        && (tok.long_cache.len() >= tok.max_long_entries
+            || tok.token_arena.len() >= tok.max_long_entries * 4)
+    {
+        tok.clear_cache()
     }
     let hit = encode_pretoken_uncached(mut tok, text, start, end)
     let inline_n = (hit.val >> 60) & 7
@@ -202,7 +210,7 @@ pub fn BigaTokenizer.decode_bytes(tok: BigaTokenizer, ids: Vec<u32>) -> Vec<u8> 
     let out: Vec<u8> = Vec.with_capacity(ids.len() * 4)
     for i in 0..ids.len() {
         let id = ids[i].to_u64()
-        if id >= tok.vocab_bytes.len() {
+        if id >= tok.vocab_bytes.len() || !tok.vocab_defined[id] {
             fail Error.Decode { message: "token id out of vocabulary range" }
         }
         let bs = tok.vocab_bytes[id]
@@ -229,8 +237,10 @@ pub fn BigaTokenizer.add_special_token(mut tok: BigaTokenizer, content: str, id:
     }
     while tok.vocab_bytes.len() <= id.to_u64() {
         tok.vocab_bytes.push([])
+        tok.vocab_defined.push(false)
     }
     tok.vocab_bytes[id.to_u64()] = move bs
+    tok.vocab_defined[id.to_u64()] = true
     tok.added_tokens.push(AddedTokenDef {
         content: content.clone(),
         id,
@@ -246,6 +256,8 @@ pub fn BigaTokenizer.set_max_cache_bytes(mut tok: BigaTokenizer, max_bytes: u64)
         slots = slots * 2
     }
     tok.short_cache.max_slots = slots
+    let long_cap = max_bytes / 128
+    tok.max_long_entries = if long_cap >= 8 { long_cap } else { 8 }
 }
 
 pub fn BigaTokenizer.clear_cache(mut tok: BigaTokenizer) {
@@ -282,8 +294,10 @@ priv fn build_from_vocab_entries(
     }
     let vocab_len = max_rank + 1
     let vocab_bytes: Vec<Vec<u8>> = Vec.with_capacity(vocab_len)
+    let vocab_defined: Vec<bool> = Vec.with_capacity(vocab_len)
     for _ in 0..vocab_len {
         vocab_bytes.push([])
+        vocab_defined.push(false)
     }
     let byte_to_id: Vec<u32> = Vec.with_capacity(256)
     for _ in 0..256 {
@@ -299,6 +313,7 @@ priv fn build_from_vocab_entries(
         let k = make_byte_key(bs)
         vocab_inv.insert(move k, r)
         vocab_bytes[r.to_u64()] = move bs
+        vocab_defined[r.to_u64()] = true
     }
     for b in 0..256u64 {
         if byte_to_id[b] == NO_MERGE {
@@ -333,9 +348,11 @@ priv fn build_from_vocab_entries(
         table: move table,
         byte_to_id: move byte_to_id,
         vocab_bytes: move vocab_bytes,
+        vocab_defined: move vocab_defined,
         token_arena: [],
         short_cache: ShortPretokenCache.new(10),
         long_cache: Map.new(),
+        max_long_entries: 0,
         scratch: MergeScratch.new(),
         symbol_scratch: [],
         added_tokens: [],
@@ -496,7 +513,7 @@ pub fn BigaTokenizer.from_hf_json(
     let added_ids: Map<u32, bool> = Map.new()
     for i in 0..parsed.added_tokens.len() {
         let atok = parsed.added_tokens[i]
-        added_ids.insert(atok.id, true)
+        added_ids.insert(atok.id, atok.special)
         added.push(AddedTokenDef {
             content: atok.content.clone(),
             id: atok.id,
@@ -507,10 +524,10 @@ pub fn BigaTokenizer.from_hf_json(
     for i in 0..keys.len() {
         let k = keys[i]
         if parsed.model.vocab.lookup(k) is .Some(id) {
-            if added_ids.lookup(id) is .Some(_) {
-                continue
-            }
             if decode_gpt2_token_str(k, u2b) is .Some(raw) {
+                if added_ids.lookup(id) is .Some(true) && raw.len() != 1 {
+                    continue
+                }
                 if id.to_u64() > max_rank {
                     max_rank = id.to_u64()
                 }
@@ -560,6 +577,7 @@ pub fn BigaTokenizer.builtin_gpt2() -> BigaTokenizer {
         ["t", "o"], ["to", "k"], ["tok", "en"], [" ", "token"],
     ]
     let vocab_bytes: Vec<Vec<u8>> = Vec.with_capacity(256 + merges.len())
+    let vocab_defined: Vec<bool> = Vec.with_capacity(256 + merges.len())
     let byte_to_id: Vec<u32> = Vec.with_capacity(256)
     let vocab_inv: Map<str, u32> = Map.new()
     for b in 0..256u64 {
@@ -567,6 +585,7 @@ pub fn BigaTokenizer.builtin_gpt2() -> BigaTokenizer {
         let k = make_byte_key(one)
         vocab_inv.insert(move k, b.to_u32())
         vocab_bytes.push(move one)
+        vocab_defined.push(true)
         byte_to_id.push(b.to_u32())
     }
     let rules: Vec<MergeRule> = []
@@ -588,6 +607,7 @@ pub fn BigaTokenizer.builtin_gpt2() -> BigaTokenizer {
                 let id = vocab_bytes.len().to_u32()
                 vocab_inv.insert(move mk, id)
                 vocab_bytes.push(move merged_bs)
+                vocab_defined.push(true)
                 rules.push(MergeRule { left: lid, right: rid, merged: id })
             }
         }
@@ -598,9 +618,11 @@ pub fn BigaTokenizer.builtin_gpt2() -> BigaTokenizer {
         table: move table,
         byte_to_id: move byte_to_id,
         vocab_bytes: move vocab_bytes,
+        vocab_defined: move vocab_defined,
         token_arena: [],
         short_cache: ShortPretokenCache.new(10),
         long_cache: Map.new(),
+        max_long_entries: 0,
         scratch: MergeScratch.new(),
         symbol_scratch: [],
         added_tokens: [],

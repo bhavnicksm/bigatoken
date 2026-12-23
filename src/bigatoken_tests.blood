@@ -101,8 +101,41 @@ test "short pretoken cache inline values, arena spill, and budget wipe" {
         let _ = tok.encode("w$i")
     }
     assert tok.cache_generations() >= 1
+    // Long pretokens (>15 bytes) must also trigger budget wipes
+    let gens_before = tok.cache_generations()
+    for i in 0..20u64 {
+        let _ = tok.encode("verylongpretokenword$i")
+    }
+    assert tok.cache_generations() > gens_before
     tok.clear_cache()
     assert tok.cache_entries() == 0
+}
+
+test "review regressions: scheme override, unicode punctuation/case, vocab gaps" {
+    // --scheme must apply even without --vocab
+    let q = load_tokenizer("qwen2", "", "")?
+    assert q.scheme == .Qwen2
+
+    // Japanese middle dot U+30FB is punctuation, not a letter
+    let jp = pretokenize_spans(.Gpt2, "テスト・テスト", 0, "テスト・テスト".len())
+    assert jp.len() == 3
+
+    // Cyrillic uppercase in o200k groups cleanly with following lowercase
+    let cyr = pretokenize_spans(.O200k, "ПриветМир", 0, "ПриветМир".len())
+    assert cyr.len() == 2
+
+    // Decoding an unassigned ID inside a vocab gap must fail with Error.Decode
+    let tok = BigaTokenizer.builtin_gpt2()
+    tok.add_special_token("<|gap_end|>", 500)
+    let gap_failed = try {
+        let _ = tok.decode([450])?
+        false
+    } catch {
+        Error.Decode { .. } => true,
+        Error.Vocab { .. } => false,
+        Error.Config { .. } => false,
+    }
+    assert gap_failed
 }
 
 test "special tokens match atomically and roundtrip" {
