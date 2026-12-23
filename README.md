@@ -1,8 +1,10 @@
-# Bigatoken
-
 <div align="center">
 
-**Up to 57× faster than HuggingFace `tokenizers` and 7.7× faster than `tiktoken` — pure Blood drop-in replacement for GigaToken.**
+<img alt="Bigatoken — BPE at GB/s, Written in Blood" src="assets/banner.png" width="100%">
+
+<br>
+
+**Up to 62× faster than HuggingFace `tokenizers` and 7.7× faster than `tiktoken` — pure Blood drop-in replacement for GigaToken.**
 
 *Tokenize your text data in pure Blood with zero external dependencies!*
 
