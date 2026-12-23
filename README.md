@@ -84,11 +84,11 @@ let ids = tok.encode_parallel(large_document)
 | GPT-2 (HF `tokenizer.json`) | `auto` (`gpt2`) | 921,575 | **537.0 MB/s** | 304.5 MB/s | 13.1 MB/s | 1.3 MB/s | **1.76×** | 100% |
 | GPT-4 / Llama 3 / Phi-4 (`cl100k`) | `cl100k` | 780,459 | **402.4 MB/s** | — | 13.1 MB/s | — | — | 100% |
 | Qwen 2 / 2.5 / Qwen 3 | `auto` (`qwen2`) | 780,539 | **340.3 MB/s** | 215.5 MB/s | — | 0.8 MB/s | **1.58×** | 100% |
-| OLMo 2 / 3 | `auto` (`olmo3`) | 780,459 | **294.5 MB/s** | 334.8 MB/s | — | 0.9 MB/s | 0.88× | 100% |
+| OLMo 2 / 3 | `auto` (`olmo3`) | 780,459 | **440.8 MB/s** | 388.3 MB/s | — | 0.9 MB/s | **1.14×** | 100% |
 | GPT-4o / GPT-OSS / Llama 4 (`o200k`) | `o200k` | 773,104 | **279.7 MB/s** | — | 8.2 MB/s | — | — | 100% |
-| ModernBERT | `auto` (`gpt2`) | 861,777 | **269.3 MB/s** | 121.1 MB/s | — | 1.2 MB/s | **2.22×** | 100% |
-| DeepSeek V3 / R1 / V4 | `auto` (`deepseek_v3`) | 876,777 | **256.7 MB/s** | 195.0 MB/s | — | 1.3 MB/s | **1.32×** | 100% |
-| TinyLlama / Llama 2 (SentencePiece) | `auto` (`sentencepiece`) | 995,213 | **156.0 MB/s** | 144.1 MB/s | — | 1.3 MB/s | **1.08×** | 100% |
+| ModernBERT | `auto` (`gpt2`) | 861,777 | **298.1 MB/s** | 117.3 MB/s | — | 1.2 MB/s | **2.54×** | 100% |
+| DeepSeek V3 / R1 / V4 | `auto` (`deepseek_v3`) | 876,777 | **368.1 MB/s** | 179.8 MB/s | — | 1.3 MB/s | **2.05×** | 100% |
+| TinyLlama / Llama 2 (SentencePiece) | `auto` (`sentencepiece`) | 929,484 | **216.0 MB/s** | 201.8 MB/s | — | 1.3 MB/s | **1.07×** | 100% |
 
 <sub>All 9 tokenizers verified 100% bit-exact (0 token mismatches) against GigaToken, HuggingFace `tokenizers`, and OpenAI `tiktoken` on the full 3,359,610-byte War and Peace corpus plus a multilingual/edge-case torture suite (CJK, Cyrillic, Greek, combining marks/NFC, emoji, CRLF, special tokens).</sub>
 

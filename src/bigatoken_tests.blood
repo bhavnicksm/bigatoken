@@ -346,13 +346,14 @@ test "review fixes: kimi han, combining marks, deepseek cjk newline, right-align
     assert d_spans.len() == 7
     assert d_spans[0].end - d_spans[0].start == 2
 
-    // SentencePiece: leading space does not double-prepend ▁, and unknown char emits unk_token
+    // SentencePiece: unconditional prepend_scheme="always" prepends ▁ even before leading space, and unknown char emits unk_token
     let spm_json = "{\"model\":{\"vocab\":{\"<unk>\":0,\"▁\":1,\"a\":2},\"merges\":[],\"byte_fallback\":false,\"unk_token\":\"<unk>\"},\"pre_tokenizer\":{\"type\":\"Metaspace\",\"prepend_scheme\":\"always\"}}"
     let spm = BigaTokenizer.from_hf_json_auto(spm_json)?
     let sp_ids = spm.encode(" a")
-    assert sp_ids.len() == 2
+    assert sp_ids.len() == 3
     assert sp_ids[0] == 1
-    assert sp_ids[1] == 2
+    assert sp_ids[1] == 1
+    assert sp_ids[2] == 2
     let unk_ids = spm.encode("z")
     assert unk_ids.len() == 2
     assert unk_ids[0] == 1

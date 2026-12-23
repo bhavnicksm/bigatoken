@@ -43,6 +43,7 @@ pub struct BigaTokenizer {
     added_by_first: Vec<Vec<u64>>,
     added_space_requires_double: bool,
     added_has_newline: bool,
+    added_has_space: bool,
 }
 
 @inline(always)
@@ -75,17 +76,23 @@ priv fn find_next_added_candidate(
         return at
     }
     if unique_count == 2 {
-        while at + 4 <= end {
+        while at + 8 <= end {
             let c0 = b[at]
             let c1 = b[at + 1]
             let c2 = b[at + 2]
             let c3 = b[at + 3]
+            let c4 = b[at + 4]
+            let c5 = b[at + 5]
+            let c6 = b[at + 6]
+            let c7 = b[at + 7]
             if c0 == fb0 || c0 == fb1 || c1 == fb0 || c1 == fb1
                 || c2 == fb0 || c2 == fb1 || c3 == fb0 || c3 == fb1
+                || c4 == fb0 || c4 == fb1 || c5 == fb0 || c5 == fb1
+                || c6 == fb0 || c6 == fb1 || c7 == fb0 || c7 == fb1
             {
                 break
             }
-            at = at + 4
+            at = at + 8
         }
         while at < end && b[at] != fb0 && b[at] != fb1 {
             at = at + 1
@@ -152,6 +159,18 @@ priv fn compose_latin_nfc(base: u8, mark: u32) -> Option<u32> {
         if base == 'o' { return .Some(243) }
         if base == 'u' { return .Some(250) }
         if base == 'y' { return .Some(253) }
+        if base == 'C' { return .Some(262) }
+        if base == 'c' { return .Some(263) }
+        if base == 'L' { return .Some(313) }
+        if base == 'l' { return .Some(314) }
+        if base == 'N' { return .Some(323) }
+        if base == 'n' { return .Some(324) }
+        if base == 'R' { return .Some(340) }
+        if base == 'r' { return .Some(341) }
+        if base == 'S' { return .Some(346) }
+        if base == 's' { return .Some(347) }
+        if base == 'Z' { return .Some(377) }
+        if base == 'z' { return .Some(378) }
     } else if mark == 770 {
         if base == 'A' { return .Some(194) }
         if base == 'E' { return .Some(202) }
@@ -537,20 +556,17 @@ priv fn encode_sentencepiece_segment_with_cache(
         return
     }
     let need_prepend = match prepend_scheme {
-        .Always => true,
+        .Always => is_first,
         .First => is_first,
         .Never => false,
     }
-    let starts_meta = b[start] == ' '
-        || (end - start >= 3 && b[start] == 226 && b[start + 1] == 150 && b[start + 2] == 129)
-    let first_prepend = need_prepend && !starts_meta
+    let first_prepend = need_prepend
 
     if !sp_split_metaspace {
-        let hit = encode_sp_piece_uncached(
+        encode_sp_piece_direct(
             table, byte_to_id, char_to_id, unk_id,
-            text, b, start, end, first_prepend, mut symbol_scratch, mut scratch, mut token_arena,
+            text, b, start, end, first_prepend, mut symbol_scratch, mut scratch, mut out,
         )
-        append_hit_tokens(hit, token_arena, mut out)
         return
     }
 
@@ -609,15 +625,38 @@ priv fn encode_sentencepiece_segment_with_cache(
                 }
             }
         } else {
-            let hit = encode_sp_piece_uncached(
+            encode_sp_piece_direct(
                 table, byte_to_id, char_to_id, unk_id,
-                text, b, piece_start, next, prep, mut symbol_scratch, mut scratch, mut token_arena,
+                text, b, piece_start, next, prep, mut symbol_scratch, mut scratch, mut out,
             )
-            append_hit_tokens(hit, token_arena, mut out)
         }
         is_first_piece = false
         piece_start = next
         at = next
+    }
+}
+
+priv fn encode_sp_piece_direct(
+    table: PairRankTable,
+    byte_to_id: Vec<u32>,
+    char_to_id: Map<str, u32>,
+    unk_id: u32,
+    text: str,
+    b: [u8],
+    start: u64,
+    end: u64,
+    prepend_meta: bool,
+    mut symbol_scratch: Vec<u32>,
+    mut scratch: MergeScratch,
+    mut out: Vec<u32>,
+) {
+    let dummy_arena: Vec<u32> = []
+    let _ = encode_sp_piece_uncached(
+        table, byte_to_id, char_to_id, unk_id,
+        text, b, start, end, prepend_meta, mut symbol_scratch, mut scratch, mut dummy_arena,
+    )
+    for i in 0..symbol_scratch.len() {
+        out.push(symbol_scratch[i])
     }
 }
 
@@ -653,8 +692,26 @@ priv fn encode_sentencepiece_segment(
     )
 }
 
-@overflow(wrap)
 priv fn encode_segment(
+    mut tok: BigaTokenizer,
+    text: str,
+    b: [u8],
+    start: u64,
+    end: u64,
+    is_first: bool,
+    mut out: Vec<u32>,
+) {
+    if tok.nfc_normalize && has_combining_marks(text, start, end) {
+        let norm = apply_nfc_slice(text, start, end)
+        let b_norm: [u8] = norm
+        encode_segment_raw(mut tok, norm, b_norm, 0, norm.len(), is_first, mut out)
+        return
+    }
+    encode_segment_raw(mut tok, text, b, start, end, is_first, mut out)
+}
+
+@overflow(wrap)
+priv fn encode_segment_raw(
     mut tok: BigaTokenizer,
     text: str,
     b: [u8],
@@ -698,11 +755,6 @@ pub fn BigaTokenizer.encode_range(
     start: u64,
     end: u64,
 ) -> Vec<u32> {
-    if tok.nfc_normalize && has_combining_marks(text, start, end) {
-        let norm = apply_nfc_slice(text, start, end)
-        let b_norm: [u8] = norm
-        return encode_range_inner(mut tok, norm, b_norm, 0, norm.len())
-    }
     let b: [u8] = text
     encode_range_inner(mut tok, text, b, start, end)
 }
@@ -759,7 +811,7 @@ priv fn encode_range_inner(
             }
             at = right_start
             seg_start = at
-            first_seg = false
+            first_seg = tok.prepend_scheme == .Always
             continue
         }
         at = at + 1
@@ -865,10 +917,6 @@ priv fn encode_chunk_local(
     end: u64,
     is_first_chunk: bool,
 ) -> Vec<u32> {
-    if tok.nfc_normalize && has_combining_marks(text, start, end) {
-        let norm = apply_nfc_slice(text, start, end)
-        return encode_chunk_local_raw(tok, norm, 0, norm.len(), is_first_chunk)
-    }
     encode_chunk_local_raw(tok, text, start, end, is_first_chunk)
 }
 
@@ -882,6 +930,10 @@ priv fn encode_chunk_local_raw(
 ) -> Vec<u32> {
     let b: [u8] = text
     let short_cache = ShortPretokenCache.new(9)
+    if tok.short_cache.max_slots > 0 {
+        let per_worker = tok.short_cache.max_slots / 8
+        short_cache.max_slots = if per_worker > 512 { per_worker } else { 512 }
+    }
     let long_cache: Map<str, Span> = Map.new()
     let token_arena: Vec<u32> = Vec.with_capacity(256)
     let symbol_scratch: Vec<u32> = Vec.with_capacity(64)
@@ -929,7 +981,7 @@ priv fn encode_chunk_local_raw(
             let right_start = if def.rstrip { strip_ws_left(text, m.end, end) } else { m.end }
             at = right_start
             seg_start = at
-            first_seg = false
+            first_seg = tok.prepend_scheme == .Always
             continue
         }
         at = at + 1
@@ -943,8 +995,37 @@ priv fn encode_chunk_local_raw(
     out
 }
 
-@overflow(wrap)
 priv fn encode_segment_local(
+    tok: BigaTokenizer,
+    text: str,
+    b: [u8],
+    start: u64,
+    end: u64,
+    is_first: bool,
+    mut short_cache: ShortPretokenCache,
+    mut long_cache: Map<str, Span>,
+    mut token_arena: Vec<u32>,
+    mut symbol_scratch: Vec<u32>,
+    mut scratch: MergeScratch,
+    mut out: Vec<u32>,
+) {
+    if tok.nfc_normalize && has_combining_marks(text, start, end) {
+        let norm = apply_nfc_slice(text, start, end)
+        let b_norm: [u8] = norm
+        encode_segment_local_raw(
+            tok, norm, b_norm, 0, norm.len(), is_first,
+            mut short_cache, mut long_cache, mut token_arena, mut symbol_scratch, mut scratch, mut out,
+        )
+        return
+    }
+    encode_segment_local_raw(
+        tok, text, b, start, end, is_first,
+        mut short_cache, mut long_cache, mut token_arena, mut symbol_scratch, mut scratch, mut out,
+    )
+}
+
+@overflow(wrap)
+priv fn encode_segment_local_raw(
     tok: BigaTokenizer,
     text: str,
     b: [u8],
@@ -1033,7 +1114,7 @@ pub fn BigaTokenizer.encode_parallel(
     let width = std.tasks.Tasks.width()
     let n = text.len()
     let can_split_sp = !tok.is_sentencepiece || tok.sp_split_metaspace
-    if width <= 1 || n < 65536 || tok.added_has_newline || !can_split_sp {
+    if width <= 1 || n < 65536 || tok.added_has_newline || tok.added_has_space || !can_split_sp {
         return tok.encode(text)
     }
     let b: [u8] = text
@@ -1207,10 +1288,21 @@ pub fn BigaTokenizer.add_added_token(mut tok: BigaTokenizer, def: AddedTokenDef)
                 tok.added_space_requires_double = false
             }
         }
+        let has_sp = false
+        let has_non_sp = false
         for i in 0..def.content.len() {
-            if def.content.byte(i) == '\n' {
+            let cb = def.content.byte(i)
+            if cb == '\n' {
                 tok.added_has_newline = true
             }
+            if cb == ' ' {
+                has_sp = true
+            } else {
+                has_non_sp = true
+            }
+        }
+        if has_sp && has_non_sp {
+            tok.added_has_space = true
         }
     }
     tok.added_tokens.push(AddedTokenDef {
@@ -1360,6 +1452,7 @@ priv fn build_from_vocab_entries(
         added_by_first: new_first_byte_buckets(),
         added_space_requires_double: true,
         added_has_newline: false,
+        added_has_space: false,
     }
     for i in 0..added.len() {
         tok.add_added_token(added[i])
@@ -1845,6 +1938,7 @@ priv fn build_hf_tokenizer(
         added_by_first: new_first_byte_buckets(),
         added_space_requires_double: true,
         added_has_newline: false,
+        added_has_space: false,
     }
     for i in 0..added.len() {
         tok.add_added_token(added[i])
@@ -2033,6 +2127,7 @@ pub fn BigaTokenizer.builtin_gpt2() -> BigaTokenizer {
         added_by_first: new_first_byte_buckets(),
         added_space_requires_double: true,
         added_has_newline: false,
+        added_has_space: false,
     }
     tok.add_special_token("<|endoftext|>", tok.vocab_size().to_u32())
     tok
