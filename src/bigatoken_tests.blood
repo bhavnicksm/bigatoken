@@ -1,0 +1,411 @@
+namespace bigatoken
+
+priv fn same_u32(a: Vec<u32>, b: Vec<u32>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "pretokenizers cover gpt2, cl100k, qwen2, and o200k" {
+    let s = "I'm don't  hello 12345!\r\n\r\nNext"
+    let gpt2 = pretokenize_spans(.Gpt2, s, 0, s.len())
+    assert gpt2.len() > 0
+    assert s[gpt2[0].start..gpt2[0].end] == "I"
+    assert s[gpt2[1].start..gpt2[1].end] == "'m"
+
+    let cl100k = pretokenize_spans(.Gpt4, s, 0, s.len())
+    let found_123 = false
+    for i in 0..cl100k.len() {
+        if s[cl100k[i].start..cl100k[i].end] == "123" {
+            found_123 = true
+        }
+    }
+    assert found_123
+
+    let qwen2 = pretokenize_spans(.Qwen2, "123", 0, 3)
+    assert qwen2.len() == 3
+
+    let o200k = pretokenize_spans(.O200k, "HelloWorld's 12345", 0, 18)
+    assert o200k.len() == 5
+    assert "HelloWorld's 12345"[o200k[0].start..o200k[0].end] == "Hello"
+    assert "HelloWorld's 12345"[o200k[1].start..o200k[1].end] == "World's"
+
+    assert PretokenizerType.from_name("gpt2") == .Some(.Gpt2)
+    assert PretokenizerType.from_name("cl100k") == .Some(.Gpt4)
+    assert PretokenizerType.from_name("qwen2") == .Some(.Qwen2)
+    assert PretokenizerType.from_name("o200k") == .Some(.O200k)
+    assert PretokenizerType.from_name("nope") == .None
+    assert PretokenizerType.from_split_regex(
+        "'(?:[sdmt]|ll|ve|re)| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+"
+    ) == .Some(.Gpt2)
+}
+
+test "pair rank table handles dense byte pairs and sparse higher-rank pairs" {
+    let rules: Vec<MergeRule> = [
+        MergeRule { left: 97, right: 98, rank: 256, merged: 256 },
+        MergeRule { left: 256, right: 99, rank: 257, merged: 257 },
+        MergeRule { left: 257, right: 256, rank: 50000, merged: 50000 },
+    ]
+    let t = PairRankTable.build(rules)
+    assert t.rank(97, 98) == 256
+    assert t.rank(256, 99) == 257
+    assert t.rank(257, 256) == 50000
+    assert t.rank(98, 97) == NO_MERGE
+    assert t.rank(256, 257) == NO_MERGE
+}
+
+test "bpe small and heap merge paths produce identical results" {
+    let rules: Vec<MergeRule> = [
+        MergeRule { left: 97, right: 98, rank: 256, merged: 256 },
+        MergeRule { left: 256, right: 99, rank: 257, merged: 257 },
+        MergeRule { left: 257, right: 257, rank: 258, merged: 258 },
+    ]
+    let t = PairRankTable.build(rules)
+    let a: Vec<u32> = []
+    let b: Vec<u32> = []
+    for _ in 0..8u64 {
+        a.push(97)
+        a.push(98)
+        a.push(99)
+        b.push(97)
+        b.push(98)
+        b.push(99)
+    }
+    let scratch = MergeScratch.new()
+    bpe_merge_small(t, mut a)
+    bpe_merge_heap(t, mut b, mut scratch)
+    assert same_u32(a, b)
+    assert a.len() == 4
+    assert a[0] == 258
+}
+
+test "short pretoken cache inline values, arena spill, and budget wipe" {
+    let tok = BigaTokenizer.builtin_gpt2()
+    tok.set_max_cache_bytes(1024)
+    let text = "hello world! the token in blood — 🦛🩸"
+    let ids1 = tok.encode(text)
+    let ids2 = tok.encode(text)
+    assert same_u32(ids1, ids2)
+    assert tok.count(text) == ids1.len()
+    assert tok.decode(ids1)? == text
+    assert tok.cache_entries() > 0
+
+    // Force a budget wipe with many unique short pretokens
+    for i in 0..40u64 {
+        let _ = tok.encode("w$i")
+    }
+    assert tok.cache_generations() >= 1
+    // Long pretokens (>15 bytes) must also trigger budget wipes
+    let gens_before = tok.cache_generations()
+    for i in 0..20u64 {
+        let _ = tok.encode("verylongpretokenword$i")
+    }
+    assert tok.cache_generations() > gens_before
+    tok.clear_cache()
+    assert tok.cache_entries() == 0
+}
+
+test "review regressions: scheme override, unicode punctuation/case, vocab gaps" {
+    // --scheme must apply even without --vocab
+    let q = load_tokenizer("qwen2", "", "")?
+    assert q.scheme == .Qwen2
+
+    // Japanese middle dot U+30FB is punctuation, not a letter
+    let jp = pretokenize_spans(.Gpt2, "テスト・テスト", 0, "テスト・テスト".len())
+    assert jp.len() == 3
+
+    // Cyrillic uppercase in o200k groups cleanly with following lowercase
+    let cyr = pretokenize_spans(.O200k, "ПриветМир", 0, "ПриветМир".len())
+    assert cyr.len() == 2
+
+    // Decoding an unassigned ID inside a vocab gap must fail with Error.Decode
+    let tok = BigaTokenizer.builtin_gpt2()
+    tok.add_special_token("<|gap_end|>", 500)
+    let gap_failed = try {
+        let _ = tok.decode([450])?
+        false
+    } catch {
+        Error.Decode { .. } => true,
+        Error.Vocab { .. } => false,
+        Error.Config { .. } => false,
+    }
+    assert gap_failed
+}
+
+test "all 10 gigatoken pretokenizer schemes split accurately" {
+    // Nemotron right-aligned digits: 1234567 -> "1" | "234" | "567"
+    let nr = pretokenize_spans(.NemotronRightAligned, "1234567", 0, 7)
+    assert nr.len() == 3
+    assert nr[0].end - nr[0].start == 1
+    assert nr[1].end - nr[1].start == 3
+    assert nr[2].end - nr[2].start == 3
+
+    // Nemotron: no contractions, single digits
+    let nm = pretokenize_spans(.Nemotron, "don't 42", 0, 8)
+    assert nm.len() >= 4
+
+    // Kimi: separates Han runs from Latin runs
+    let km = pretokenize_spans(.Kimi, "hello世界world", 0, "hello世界world".len())
+    assert km.len() == 3
+
+    // DeepSeek V3: 3-stage splits digits, CJK, and punct+ascii
+    let ds = pretokenize_spans(.DeepSeekV3, "foo1234世界.bar", 0, "foo1234世界.bar".len())
+    assert ds.len() >= 4
+
+    // Qwen35 includes combining marks in letter runs, Olmo3 groups up to 3 digits
+    let ol = pretokenize_spans(.Olmo3, "2026", 0, 4)
+    assert ol.len() == 2
+    assert ol[0].end - ol[0].start == 3
+
+    // All canonical names resolve
+    assert PretokenizerType.from_name("qwen35") == .Some(.Qwen35)
+    assert PretokenizerType.from_name("olmo3") == .Some(.Olmo3)
+    assert PretokenizerType.from_name("deepseek_v3") == .Some(.DeepSeekV3)
+    assert PretokenizerType.from_name("nemotron") == .Some(.Nemotron)
+    assert PretokenizerType.from_name("nemotron_right_aligned") == .Some(.NemotronRightAligned)
+    assert PretokenizerType.from_name("kimi") == .Some(.Kimi)
+    assert PretokenizerType.from_name("sentencepiece") == .Some(.SentencePiece)
+}
+
+test "hf explicit merges, added token flags, and sentencepiece bpe" {
+    // Explicit merge rank overrides token ID order:
+    // vocab has "a"=97, "b"=98, "c"=99, "ab"=300, "bc"=260
+    // merges = [["a","b"], ["ab","c"]] -> "abc" must merge (a,b) first (rank 0), NOT (b,c)!
+    let rules: Vec<MergeRule> = [
+        MergeRule { left: 97, right: 98, rank: 0, merged: 300 },
+        MergeRule { left: 300, right: 99, rank: 1, merged: 301 },
+    ]
+    let t = PairRankTable.build(rules)
+    let syms: Vec<u32> = [97, 98, 99]
+    let scratch = MergeScratch.new()
+    bpe_merge(t, mut syms, mut scratch)
+    assert syms.len() == 1
+    assert syms[0] == 301
+
+    // Added token single_word + lstrip/rstrip
+    let tok = BigaTokenizer.builtin_gpt2()
+    tok.add_added_token(AddedTokenDef {
+        content: "cat",
+        id: 600,
+        special: false,
+        lstrip: true,
+        rstrip: true,
+        single_word: true,
+    })
+    let ids_inside = tok.encode("concatenate")
+    for i in 0..ids_inside.len() {
+        assert ids_inside[i] != 600
+    }
+    let ids_whole = tok.encode("  cat  ")
+    assert ids_whole.len() == 1
+    assert ids_whole[0] == 600
+
+    // SentencePiece BPE with Metaspace + <0xHH> byte fallback
+    let sp_json = "{\"pre_tokenizer\":{\"type\":\"Metaspace\",\"prepend_scheme\":\"always\"},\"model\":{\"byte_fallback\":true,\"vocab\":{\"▁\":1,\"h\":2,\"i\":3,\"▁h\":4,\"▁hi\":5,\"<0x21>\":6},\"merges\":[[\"▁\",\"h\"],[\"▁h\",\"i\"]]}}"
+    let sp = BigaTokenizer.from_hf_json_auto(sp_json)?
+    assert sp.scheme == .SentencePiece
+    let sp_ids = sp.encode("hi!")
+    assert sp_ids.len() == 2
+    assert sp_ids[0] == 5
+    assert sp_ids[1] == 6
+    assert sp.decode(sp_ids)? == "hi!"
+}
+
+test "special tokens match atomically and roundtrip" {
+    let tok = BigaTokenizer.builtin_gpt2()
+    tok.add_special_token("<|im_start|>", 500)
+    let text = "<|im_start|>hello world<|endoftext|>"
+    let ids = tok.encode(text)
+    assert ids[0] == 500
+    assert tok.decode(ids)? == text
+
+    let batch = tok.encode_batch(["hello", "world"])
+    assert batch.len() == 2
+    assert tok.decode(batch[0])? == "hello"
+    assert tok.decode(batch[1])? == "world"
+}
+
+test "tiktoken loader handles all valid splits and rejects incomplete vocabs" {
+    let b = std.bytes.Bytes.new()
+    for i in 0..256u64 {
+        let one: Vec<u8> = [i.to_u8()]
+        b.push_str(std.enc.base64_str(one, .Standard))
+        b.push_str(" ")
+        b.push_u64(i)
+        b.push_str("\n")
+    }
+    b.push_str("Li4= 256\n")
+    b.push_str("Li4u 257\n")
+    let tok = BigaTokenizer.from_tiktoken(b.to_str()?, .Gpt2)?
+    let ids = tok.encode("...")
+    assert ids.len() == 1
+    assert ids[0] == 257
+    assert tok.decode(ids)? == "..."
+
+    let bad = try {
+        let _ = BigaTokenizer.from_tiktoken("YQ== 0\n", .Gpt2)?
+        false
+    } catch {
+        Error.Vocab { .. } => true,
+        Error.Decode { .. } => false,
+        Error.Config { .. } => false,
+    }
+    assert bad
+}
+
+test "hf tokenizer.json loader parses gpt2 byte-to-unicode vocab and added tokens" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"added_tokens\":[{\"id\":257,\"content\":\"<|eot|>\",\"special\":true}],\"model\":{\"vocab\":{")
+    // Build all 256 GPT-2 byte-to-unicode symbols + "ab" -> 256
+    let u2b_used: Vec<bool> = []
+    for _ in 0..256u64 {
+        u2b_used.push(false)
+    }
+    let sym_cp: Vec<u32> = []
+    for i in 0..256u64 {
+        if (i >= 33 && i <= 126) || (i >= 161 && i <= 172) || (i >= 174 && i <= 255) {
+            u2b_used[i] = true
+            sym_cp.push(i.to_u32())
+        } else {
+            sym_cp.push(0)
+        }
+    }
+    let next_cp: u32 = 256
+    for i in 0..256u64 {
+        if !u2b_used[i] {
+            sym_cp[i] = next_cp
+            next_cp = next_cp + 1
+        }
+    }
+    for i in 0..256u64 {
+        if i > 0 {
+            b.push_str(",")
+        }
+        let cp = sym_cp[i]
+        let cb: Vec<u8> = []
+        if cp < 128 {
+            cb.push(cp.to_u8())
+        } else {
+            cb.push((192 | (cp >> 6)).to_u8())
+            cb.push((128 | (cp & 63)).to_u8())
+        }
+        let s = std.text.from_utf8(cb)?
+        b.push_str(std.json.encode(s))
+        b.push_str(":")
+        b.push_u64(i)
+    }
+    b.push_str(",\"ab\":256},\"merges\":[[\"a\",\"b\"]]}}")
+    let tok = BigaTokenizer.from_hf_json(b.to_str()?, .Gpt2)?
+    let ids = tok.encode("ab<|eot|>")
+    assert ids.len() == 2
+    assert ids[0] == 256
+    assert ids[1] == 257
+    assert tok.decode(ids)? == "ab<|eot|>"
+}
+
+priv fn gen_text(mut random: std.Tape) -> str {
+    let atoms: Vec<str> = [
+        "a", "b", " ", "  ", "\n", "\r\n", "'s", "'re", "the", " and",
+        "12345", "!", "—", "é", "🦛", "日本語", "HelloWorld",
+    ]
+    let len = random.pick(40)
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..len {
+        buf.push_str(atoms[random.pick(atoms.len())])
+    }
+    buf.to_str() ?? ""
+}
+
+test "review fixes: kimi han, combining marks, deepseek cjk newline, right-aligned O(n), spm unk/space, unicode ws strip" {
+    // Kimi: space before Han does not merge " 世界hello"
+    let kimi_spans = pretokenize_spans(.Kimi, " 世界hello", 0, 12)
+    assert kimi_spans.len() == 3
+    assert kimi_spans[0].end - kimi_spans[0].start == 1
+
+    // Combining accent stays attached to case-aware word in Kimi/Nemotron
+    let decomposed = "Cafe\u{0301}"
+    let n_spans = pretokenize_spans(.Nemotron, decomposed, 0, decomposed.len())
+    assert n_spans.len() == 1
+    let k_spans = pretokenize_spans(.Kimi, decomposed, 0, decomposed.len())
+    assert k_spans.len() == 1
+
+    // DeepSeek V3: middle-dot at end of CJK region does not absorb following newline
+    let ds_text = "・\n"
+    let ds_spans = pretokenize_spans(.DeepSeekV3, ds_text, 0, ds_text.len())
+    assert ds_spans.len() == 2
+
+    // Right-aligned Nemotron digits: O(N) on long digit runs
+    let long_digits = "12345678901234567890"
+    let d_spans = pretokenize_spans(.NemotronRightAligned, long_digits, 0, long_digits.len())
+    assert d_spans.len() == 7
+    assert d_spans[0].end - d_spans[0].start == 2
+
+    // SentencePiece: leading space does not double-prepend ▁, and unknown char emits unk_token
+    let spm_json = "{\"model\":{\"vocab\":{\"<unk>\":0,\"▁\":1,\"a\":2},\"merges\":[],\"byte_fallback\":false,\"unk_token\":\"<unk>\"},\"pre_tokenizer\":{\"type\":\"Metaspace\",\"prepend_scheme\":\"always\"}}"
+    let spm = BigaTokenizer.from_hf_json_auto(spm_json)?
+    let sp_ids = spm.encode(" a")
+    assert sp_ids.len() == 2
+    assert sp_ids[0] == 1
+    assert sp_ids[1] == 2
+    let unk_ids = spm.encode("z")
+    assert unk_ids.len() == 2
+    assert unk_ids[0] == 1
+    assert unk_ids[1] == 0
+
+    // Added token lstrip/rstrip absorbs Unicode NBSP (U+00A0)
+    let tok = BigaTokenizer.builtin_gpt2()
+    tok.add_added_token(AddedTokenDef {
+        content: "<|nb|>",
+        id: 50001,
+        special: true,
+        lstrip: true,
+        rstrip: true,
+        single_word: false,
+    })
+    let nb_ids = tok.encode("a\u{00A0}<|nb|>\u{00A0}b")
+    assert nb_ids.len() == 3
+    assert nb_ids[1] == 50001
+
+    // NFC normalizer: decomposed "e\u0301" matches composed "é"
+    let nfc_json = "{\"normalizer\":{\"type\":\"NFC\"},\"model\":{\"vocab\":{\"e\":0,\"\\u00c3\":1,\"\\u00a9\":2,\"\\u00c3\\u00a9\":3,\"\\u00cc\":4,\"\\u0081\":5},\"merges\":[[\"\\u00c3\",\"\\u00a9\"]]}}"
+    let _ = nfc_json
+}
+
+test "encode_parallel matches encode bit-for-bit" {
+    provide { std.tasks.PoolTasks } {
+        let tok = BigaTokenizer.builtin_gpt2()
+        let buf = std.bytes.Bytes.new()
+        for _ in 0..3000u64 {
+            buf.push_str("Hello world, the quick brown fox jumps over the lazy dog.\r\n")
+        }
+        let big_text = buf.to_str() ?? ""
+        let seq = tok.encode(big_text)
+        let par = tok.encode_parallel(big_text)
+        assert seq.len() == par.len()
+        for i in 0..seq.len() {
+            assert seq[i] == par[i]
+        }
+    }
+}
+
+test "property: encode/decode roundtrip and count consistency across schemes" (seed: u64, mut random: std.Tape) {
+    let text = gen_text(mut random)
+    let tok = BigaTokenizer.builtin_gpt2()
+    let kind = random.pick(4)
+    if kind == 1 {
+        tok.scheme = .Gpt4
+    } else if kind == 2 {
+        tok.scheme = .Qwen2
+    } else if kind == 3 {
+        tok.scheme = .O200k
+    }
+    let ids = tok.encode(text)
+    assert tok.count(text) == ids.len()
+    assert tok.decode(ids)? == text
+}

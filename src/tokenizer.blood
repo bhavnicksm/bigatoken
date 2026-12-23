@@ -1,0 +1,2039 @@
+namespace bigatoken
+
+// BigaTokenizer: full GigaToken-compatible tokenizer rewritten in pure Blood.
+// Supports:
+// - All 10 ByteLevel BPE pretokenizer schemes (gpt2, gpt4/cl100k, qwen2, qwen35,
+//   olmo3, deepseek_v3, o200k, nemotron, nemotron_right_aligned, kimi)
+// - SentencePiece BPE (byte_fallback <0xHH>, Metaspace ▁, PrependScheme) for
+//   Llama 2 / TinyLlama / Phi-3 / CodeLlama / Mistral / Gemma 1/3/4
+// - Hybrid PairRankTable (dense 256x256 + packed-u64 Fibonacci hash + explicit HF merge ranks)
+// - Dual-path BPE merge (inline array scan <= 32, min-heap + DLL > 32)
+// - 15-byte ShortPretokenCache with inline up-to-4-token values + CacheBudget
+// - Added/special token atomic matching (lstrip, rstrip, single_word, special)
+// - .tiktoken and HuggingFace tokenizer.json loaders (with pre_tokenizer auto-detection)
+
+pub struct BigaTokenizer {
+    pub scheme: PretokenizerType,
+    table: PairRankTable,
+    byte_to_id: Vec<u32>,
+    vocab_bytes: Vec<Vec<u8>>,
+    vocab_defined: Vec<bool>,
+    whole_word_vocab: Map<str, u32>,
+    ignore_merges: bool,
+    is_sentencepiece: bool,
+    sp_split_metaspace: bool,
+    nfc_normalize: bool,
+    prepend_scheme: PrependScheme,
+    unk_id: u32,
+    char_to_id: Map<str, u32>,
+    token_arena: Vec<u32>,
+    short_cache: ShortPretokenCache,
+    long_cache: Map<str, Span>,
+    max_long_entries: u64,
+    scratch: MergeScratch,
+    symbol_scratch: Vec<u32>,
+    added_tokens: Vec<AddedTokenDef>,
+    added_mask0: u64,
+    added_mask1: u64,
+    added_mask2: u64,
+    added_mask3: u64,
+    added_single_byte: u8,
+    added_second_byte: u8,
+    added_unique_first: u64,
+    added_by_first: Vec<Vec<u64>>,
+    added_space_requires_double: bool,
+    added_has_newline: bool,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn find_next_added_candidate(
+    b: [u8],
+    start: u64,
+    end: u64,
+    unique_count: u64,
+    fb0: u8,
+    fb1: u8,
+    m0: u64,
+    m1: u64,
+    m2: u64,
+    m3: u64,
+) -> u64 {
+    let at = start
+    if unique_count == 1 {
+        while at + 8 <= end {
+            if b[at] == fb0 || b[at + 1] == fb0 || b[at + 2] == fb0 || b[at + 3] == fb0
+                || b[at + 4] == fb0 || b[at + 5] == fb0 || b[at + 6] == fb0 || b[at + 7] == fb0
+            {
+                break
+            }
+            at = at + 8
+        }
+        while at < end && b[at] != fb0 {
+            at = at + 1
+        }
+        return at
+    }
+    if unique_count == 2 {
+        while at + 4 <= end {
+            let c0 = b[at]
+            let c1 = b[at + 1]
+            let c2 = b[at + 2]
+            let c3 = b[at + 3]
+            if c0 == fb0 || c0 == fb1 || c1 == fb0 || c1 == fb1
+                || c2 == fb0 || c2 == fb1 || c3 == fb0 || c3 == fb1
+            {
+                break
+            }
+            at = at + 4
+        }
+        while at < end && b[at] != fb0 && b[at] != fb1 {
+            at = at + 1
+        }
+        return at
+    }
+    while at < end {
+        if added_first_hit(m0, m1, m2, m3, b[at]) {
+            return at
+        }
+        at = at + 1
+    }
+    end
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn added_first_hit(m0: u64, m1: u64, m2: u64, m3: u64, b: u8) -> bool {
+    let idx = b.to_u64()
+    if idx < 64 {
+        return ((m0 >> idx) & 1) != 0
+    }
+    if idx < 128 {
+        return ((m1 >> (idx - 64)) & 1) != 0
+    }
+    if idx < 192 {
+        return ((m2 >> (idx - 128)) & 1) != 0
+    }
+    ((m3 >> (idx - 192)) & 1) != 0
+}
+
+priv fn new_first_byte_buckets() -> Vec<Vec<u64>> {
+    let t: Vec<Vec<u64>> = Vec.with_capacity(256)
+    for _ in 0..256u64 {
+        t.push([])
+    }
+    t
+}
+
+priv fn compose_latin_nfc(base: u8, mark: u32) -> Option<u32> {
+    // Common Latin NFD combining marks (U+0300 grave, U+0301 acute, U+0302 circumflex,
+    // U+0303 tilde, U+0308 diaeresis, U+030A ring above, U+0327 cedilla)
+    if mark == 768 {
+        if base == 'A' { return .Some(192) }
+        if base == 'E' { return .Some(200) }
+        if base == 'I' { return .Some(204) }
+        if base == 'O' { return .Some(210) }
+        if base == 'U' { return .Some(217) }
+        if base == 'a' { return .Some(224) }
+        if base == 'e' { return .Some(232) }
+        if base == 'i' { return .Some(236) }
+        if base == 'o' { return .Some(242) }
+        if base == 'u' { return .Some(249) }
+    } else if mark == 769 {
+        if base == 'A' { return .Some(193) }
+        if base == 'E' { return .Some(201) }
+        if base == 'I' { return .Some(205) }
+        if base == 'O' { return .Some(211) }
+        if base == 'U' { return .Some(218) }
+        if base == 'Y' { return .Some(221) }
+        if base == 'a' { return .Some(225) }
+        if base == 'e' { return .Some(233) }
+        if base == 'i' { return .Some(237) }
+        if base == 'o' { return .Some(243) }
+        if base == 'u' { return .Some(250) }
+        if base == 'y' { return .Some(253) }
+    } else if mark == 770 {
+        if base == 'A' { return .Some(194) }
+        if base == 'E' { return .Some(202) }
+        if base == 'I' { return .Some(206) }
+        if base == 'O' { return .Some(212) }
+        if base == 'U' { return .Some(219) }
+        if base == 'a' { return .Some(226) }
+        if base == 'e' { return .Some(234) }
+        if base == 'i' { return .Some(238) }
+        if base == 'o' { return .Some(244) }
+        if base == 'u' { return .Some(251) }
+    } else if mark == 771 {
+        if base == 'A' { return .Some(195) }
+        if base == 'N' { return .Some(209) }
+        if base == 'O' { return .Some(213) }
+        if base == 'a' { return .Some(227) }
+        if base == 'n' { return .Some(241) }
+        if base == 'o' { return .Some(245) }
+    } else if mark == 776 {
+        if base == 'A' { return .Some(196) }
+        if base == 'E' { return .Some(203) }
+        if base == 'I' { return .Some(207) }
+        if base == 'O' { return .Some(214) }
+        if base == 'U' { return .Some(220) }
+        if base == 'a' { return .Some(228) }
+        if base == 'e' { return .Some(235) }
+        if base == 'i' { return .Some(239) }
+        if base == 'o' { return .Some(246) }
+        if base == 'u' { return .Some(252) }
+        if base == 'y' { return .Some(255) }
+    } else if mark == 778 {
+        if base == 'A' { return .Some(197) }
+        if base == 'a' { return .Some(229) }
+    } else if mark == 807 {
+        if base == 'C' { return .Some(199) }
+        if base == 'c' { return .Some(231) }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn has_combining_marks(text: str, start: u64, end: u64) -> bool {
+    let b: [u8] = text
+    let i = start
+    while i < end {
+        let c = b[i]
+        if c == 204 || c == 205 {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+priv fn apply_nfc_slice(text: str, start: u64, end: u64) -> str {
+    let b: [u8] = text
+    let out: Vec<u8> = Vec.with_capacity(end - start)
+    let i = start
+    while i < end {
+        let c = b[i]
+        if c < 128 && i + 2 < end && (b[i + 1] == 204 || b[i + 1] == 205) {
+            let d = std.text.decode_char(text, i + 1)
+            if compose_latin_nfc(c, d.c) is .Some(cp) {
+                // All composed Latin-1 codepoints are in U+00C0..U+00FF (2-byte UTF-8)
+                out.push((192 | (cp >> 6)).to_u8())
+                out.push((128 | (cp & 63)).to_u8())
+                i = i + 1 + d.len
+                continue
+            }
+        }
+        out.push(c)
+        i = i + 1
+    }
+    std.text.from_utf8(out) catch { std.Malformed { .. } => text[start..end].clone() }
+}
+
+priv fn make_byte_key(bs: Vec<u8>) -> str {
+    std.enc.base64_str(bs, .Standard)
+}
+
+priv fn str_to_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn is_unicode_ws_cp(cp: u32) -> bool {
+    cp == 32
+        || cp == 9
+        || cp == 10
+        || cp == 11
+        || cp == 12
+        || cp == 13
+        || cp == 133
+        || cp == 160
+        || cp == 5760
+        || (cp >= 8192 && cp <= 8202)
+        || cp == 8232
+        || cp == 8233
+        || cp == 8239
+        || cp == 8287
+        || cp == 12288
+}
+
+priv fn strip_ws_right(text: str, seg_start: u64, limit: u64) -> u64 {
+    let at = limit
+    while at > seg_start {
+        let prev = at - 1
+        let b = text.byte(prev)
+        if b < 128 {
+            if is_unicode_ws_cp(b.to_u32()) {
+                at = prev
+                continue
+            }
+            break
+        }
+        // Step back to UTF-8 lead byte
+        let p = prev
+        while p > seg_start && (text.byte(p) & 192) == 128 {
+            p = p - 1
+        }
+        let d = std.text.decode_char(text, p)
+        if is_unicode_ws_cp(d.c) {
+            at = p
+        } else {
+            break
+        }
+    }
+    at
+}
+
+priv fn strip_ws_left(text: str, start: u64, end: u64) -> u64 {
+    let at = start
+    while at < end {
+        let b = text.byte(at)
+        if b < 128 {
+            if is_unicode_ws_cp(b.to_u32()) {
+                at = at + 1
+                continue
+            }
+            break
+        }
+        let d = std.text.decode_char(text, at)
+        if is_unicode_ws_cp(d.c) {
+            at = at + d.len
+        } else {
+            break
+        }
+    }
+    at
+}
+
+priv fn encode_pretoken_uncached(
+    mut tok: BigaTokenizer,
+    text: str,
+    start: u64,
+    end: u64,
+) -> CacheHit {
+    if tok.ignore_merges {
+        let raw_slice = text[start..end]
+        if tok.whole_word_vocab.lookup(raw_slice) is .Some(wid) {
+            tok.symbol_scratch.clear()
+            tok.symbol_scratch.push(wid)
+            return pack_inline_hit(tok.symbol_scratch)
+        }
+    }
+    tok.symbol_scratch.clear()
+    for i in start..end {
+        let b = text.byte(i).to_u64()
+        tok.symbol_scratch.push(tok.byte_to_id[b])
+    }
+    bpe_merge(tok.table, mut tok.symbol_scratch, mut tok.scratch)
+    let len = tok.symbol_scratch.len()
+    if len <= 4 {
+        return pack_inline_hit(tok.symbol_scratch)
+    }
+    let offset = tok.token_arena.len()
+    for i in 0..len {
+        tok.token_arena.push(tok.symbol_scratch[i])
+    }
+    pack_arena_hit(offset.to_u32(), len.to_u32())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn encode_pretoken_hit(
+    mut tok: BigaTokenizer,
+    text: str,
+    b: [u8],
+    start: u64,
+    end: u64,
+) -> CacheHit {
+    let byte_len = end - start
+    if byte_len <= 15 {
+        let key = pack_short_key_bytes(b, start, end)
+        if tok.short_cache.lookup(key) is .Some(hit) {
+            return hit
+        }
+        let hit = encode_pretoken_uncached(mut tok, text, start, end)
+        let wiped = tok.short_cache.insert(key, hit)
+        if wiped {
+            tok.token_arena.clear()
+            tok.long_cache = Map.new()
+            if ((hit.val >> 60) & 7) == 0 {
+                let fresh = encode_pretoken_uncached(mut tok, text, start, end)
+                let _ = tok.short_cache.insert(key, fresh)
+                return fresh
+            }
+        }
+        return hit
+    }
+    let slice = text[start..end].clone()
+    if tok.long_cache.lookup(slice) is .Some(span) {
+        return pack_arena_hit(span.start.to_u32(), span.end.to_u32())
+    }
+    if tok.max_long_entries > 0
+        && (tok.long_cache.len() >= tok.max_long_entries
+            || tok.token_arena.len() >= tok.max_long_entries * 4)
+    {
+        tok.clear_cache()
+    }
+    let hit = encode_pretoken_uncached(mut tok, text, start, end)
+    let inline_n = (hit.val >> 60) & 7
+    if inline_n > 0 {
+        let offset = tok.token_arena.len()
+        for i in 0..tok.symbol_scratch.len() {
+            tok.token_arena.push(tok.symbol_scratch[i])
+        }
+        tok.long_cache.insert(move slice, Span { start: offset, end: inline_n })
+    } else {
+        let offset = hit.ext & 4294967295
+        let len = hit.ext >> 32
+        tok.long_cache.insert(move slice, Span { start: offset, end: len })
+    }
+    hit
+}
+
+@overflow(wrap)
+priv fn match_added_at(
+    added: Vec<AddedTokenDef>,
+    bucket: Vec<u64>,
+    b: [u8],
+    seg_start: u64,
+    at: u64,
+    end: u64,
+) -> Option<Span> {
+    // Leftmost-longest match among added tokens sharing first byte at `at`, honoring single_word.
+    let best_idx: u64 = 0
+    let best_len: u64 = 0
+    for bi in 0..bucket.len() {
+        let i = bucket[bi]
+        let def = added[i]
+        let pat = def.content
+        let plen = pat.len()
+        if plen > best_len && at + plen <= end {
+            if def.single_word {
+                if at > seg_start && is_word_byte(b[at - 1]) {
+                    continue
+                }
+                if at + plen < end && is_word_byte(b[at + plen]) {
+                    continue
+                }
+            }
+            let pb: [u8] = pat
+            let ok = for j in 0..plen {
+                if b[at + j] != pb[j] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok {
+                best_idx = i
+                best_len = plen
+            }
+        }
+    }
+    if best_len > 0 {
+        return .Some(Span { start: best_idx, end: at + best_len })
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// SentencePiece BPE encoding (Metaspace ▁ + <0xHH> byte fallback + fast cache)
+// ---------------------------------------------------------------------------
+
+priv fn encode_sp_piece_uncached(
+    table: PairRankTable,
+    byte_to_id: Vec<u32>,
+    char_to_id: Map<str, u32>,
+    unk_id: u32,
+    text: str,
+    b: [u8],
+    start: u64,
+    end: u64,
+    prepend_meta: bool,
+    mut symbol_scratch: Vec<u32>,
+    mut scratch: MergeScratch,
+    mut token_arena: Vec<u32>,
+) -> CacheHit {
+    let norm: Vec<u8> = Vec.with_capacity((end - start) * 2 + 4)
+    if prepend_meta {
+        norm.push(226)
+        norm.push(150)
+        norm.push(129)
+    }
+    for i in start..end {
+        let c = b[i]
+        if c == ' ' {
+            norm.push(226)
+            norm.push(150)
+            norm.push(129)
+        } else {
+            norm.push(c)
+        }
+    }
+    let norm_str = std.text.from_utf8(norm) catch { std.Malformed { .. } => text[start..end].clone() }
+    symbol_scratch.clear()
+    let at: u64 = 0
+    while at < norm_str.len() {
+        let d = std.text.decode_char(norm_str, at)
+        let ch = norm_str[at..(at + d.len)]
+        if char_to_id.lookup(ch) is .Some(cid) {
+            symbol_scratch.push(cid)
+        } else {
+            let all_fb = for j in at..(at + d.len) {
+                if byte_to_id[norm_str.byte(j).to_u64()] == NO_MERGE {
+                    break false
+                }
+            } else {
+                true
+            }
+            if all_fb {
+                for j in at..(at + d.len) {
+                    symbol_scratch.push(byte_to_id[norm_str.byte(j).to_u64()])
+                }
+            } else if unk_id != NO_MERGE {
+                symbol_scratch.push(unk_id)
+            }
+        }
+        at = at + d.len
+    }
+    bpe_merge(table, mut symbol_scratch, mut scratch)
+    let len = symbol_scratch.len()
+    if len >= 1 && len <= 4 {
+        return pack_inline_hit(symbol_scratch)
+    }
+    let offset = token_arena.len()
+    for i in 0..len {
+        token_arena.push(symbol_scratch[i])
+    }
+    pack_arena_hit(offset.to_u32(), len.to_u32())
+}
+
+priv fn encode_sentencepiece_segment_with_cache(
+    table: PairRankTable,
+    byte_to_id: Vec<u32>,
+    char_to_id: Map<str, u32>,
+    prepend_scheme: PrependScheme,
+    unk_id: u32,
+    sp_split_metaspace: bool,
+    shared_cache: ShortPretokenCache,
+    use_shared: bool,
+    text: str,
+    b: [u8],
+    start: u64,
+    end: u64,
+    is_first: bool,
+    mut short_cache: ShortPretokenCache,
+    mut token_arena: Vec<u32>,
+    mut symbol_scratch: Vec<u32>,
+    mut scratch: MergeScratch,
+    mut out: Vec<u32>,
+) {
+    if start >= end {
+        return
+    }
+    let need_prepend = match prepend_scheme {
+        .Always => true,
+        .First => is_first,
+        .Never => false,
+    }
+    let starts_meta = b[start] == ' '
+        || (end - start >= 3 && b[start] == 226 && b[start + 1] == 150 && b[start + 2] == 129)
+    let first_prepend = need_prepend && !starts_meta
+
+    if !sp_split_metaspace {
+        let hit = encode_sp_piece_uncached(
+            table, byte_to_id, char_to_id, unk_id,
+            text, b, start, end, first_prepend, mut symbol_scratch, mut scratch, mut token_arena,
+        )
+        append_hit_tokens(hit, token_arena, mut out)
+        return
+    }
+
+    // Lossless Metaspace word splitting: when no vocab token contains `<non-▁>▁`,
+    // splitting before every ASCII `' '` preceded by a non-`' '` byte never crosses
+    // any valid BPE merge, while keeping multi-space runs ("  ", "   ") intact.
+    let piece_start = start
+    let at = start
+    let is_first_piece = true
+    while at < end {
+        // Scan until we hit `' '` preceded by a non-`' '` byte
+        let next = at + 1
+        while next < end {
+            if b[next] == ' ' && b[next - 1] != ' ' {
+                break
+            }
+            next = next + 1
+        }
+        let prep = is_first_piece && first_prepend
+        let plen = next - piece_start
+        if !prep && plen <= 15 {
+            let key = pack_short_key_bytes(b, piece_start, next)
+            let shared_ok = false
+            if use_shared {
+                if shared_cache.lookup(key) is .Some(shit) {
+                    if ((shit.val >> 60) & 7) > 0 {
+                        append_hit_tokens(shit, token_arena, mut out)
+                        shared_ok = true
+                    }
+                }
+            }
+            if !shared_ok {
+                if short_cache.lookup(key) is .Some(hit) {
+                    append_hit_tokens(hit, token_arena, mut out)
+                } else {
+                    let hit = encode_sp_piece_uncached(
+                        table, byte_to_id, char_to_id, unk_id,
+                        text, b, piece_start, next, false, mut symbol_scratch, mut scratch, mut token_arena,
+                    )
+                    let wiped = short_cache.insert(key, hit)
+                    if wiped {
+                        token_arena.clear()
+                        if ((hit.val >> 60) & 7) == 0 {
+                            let fresh = encode_sp_piece_uncached(
+                                table, byte_to_id, char_to_id, unk_id,
+                                text, b, piece_start, next, false, mut symbol_scratch, mut scratch, mut token_arena,
+                            )
+                            let _ = short_cache.insert(key, fresh)
+                            append_hit_tokens(fresh, token_arena, mut out)
+                        } else {
+                            append_hit_tokens(hit, token_arena, mut out)
+                        }
+                    } else {
+                        append_hit_tokens(hit, token_arena, mut out)
+                    }
+                }
+            }
+        } else {
+            let hit = encode_sp_piece_uncached(
+                table, byte_to_id, char_to_id, unk_id,
+                text, b, piece_start, next, prep, mut symbol_scratch, mut scratch, mut token_arena,
+            )
+            append_hit_tokens(hit, token_arena, mut out)
+        }
+        is_first_piece = false
+        piece_start = next
+        at = next
+    }
+}
+
+priv fn encode_sentencepiece_segment(
+    mut tok: BigaTokenizer,
+    text: str,
+    b: [u8],
+    start: u64,
+    end: u64,
+    is_first: bool,
+    mut out: Vec<u32>,
+) {
+    let dummy = ShortPretokenCache.new(1)
+    encode_sentencepiece_segment_with_cache(
+        tok.table,
+        tok.byte_to_id,
+        tok.char_to_id,
+        tok.prepend_scheme,
+        tok.unk_id,
+        tok.sp_split_metaspace,
+        dummy,
+        false,
+        text,
+        b,
+        start,
+        end,
+        is_first,
+        mut tok.short_cache,
+        mut tok.token_arena,
+        mut tok.symbol_scratch,
+        mut tok.scratch,
+        mut out,
+    )
+}
+
+@overflow(wrap)
+priv fn encode_segment(
+    mut tok: BigaTokenizer,
+    text: str,
+    b: [u8],
+    start: u64,
+    end: u64,
+    is_first: bool,
+    mut out: Vec<u32>,
+) {
+    if tok.is_sentencepiece {
+        encode_sentencepiece_segment(mut tok, text, b, start, end, is_first, mut out)
+        return
+    }
+    let at = start
+    while at < end {
+        if tok.scheme == .NemotronRightAligned && is_digit_at(text, at) {
+            let run = scan_digit_run(text, at, end)
+            let rem = run.start % 3
+            let first = if rem == 0 { 3 } else { rem }
+            let next = scan_digits_n(text, at, run.end, first)
+            let hit = encode_pretoken_hit(mut tok, text, b, at, next)
+            append_hit_tokens(hit, tok.token_arena, mut out)
+            at = next
+            while at < run.end {
+                let g_end = scan_digits_n(text, at, run.end, 3)
+                let g_hit = encode_pretoken_hit(mut tok, text, b, at, g_end)
+                append_hit_tokens(g_hit, tok.token_arena, mut out)
+                at = g_end
+            }
+            continue
+        }
+        let next = advance_pretoken(tok.scheme, text, at, end)
+        let hit = encode_pretoken_hit(mut tok, text, b, at, next)
+        append_hit_tokens(hit, tok.token_arena, mut out)
+        at = next
+    }
+}
+
+pub fn BigaTokenizer.encode_range(
+    mut tok: BigaTokenizer,
+    text: str,
+    start: u64,
+    end: u64,
+) -> Vec<u32> {
+    if tok.nfc_normalize && has_combining_marks(text, start, end) {
+        let norm = apply_nfc_slice(text, start, end)
+        let b_norm: [u8] = norm
+        return encode_range_inner(mut tok, norm, b_norm, 0, norm.len())
+    }
+    let b: [u8] = text
+    encode_range_inner(mut tok, text, b, start, end)
+}
+
+@overflow(wrap)
+priv fn encode_range_inner(
+    mut tok: BigaTokenizer,
+    text: str,
+    b: [u8],
+    start: u64,
+    end: u64,
+) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity((end - start) / 3 + 4)
+    if tok.added_tokens.is_empty() {
+        encode_segment(mut tok, text, b, start, end, true, mut out)
+        return out
+    }
+    let seg_start = start
+    let at = start
+    let first_seg = true
+    let m0 = tok.added_mask0
+    let m1 = tok.added_mask1
+    let m2 = tok.added_mask2
+    let m3 = tok.added_mask3
+    let uc = tok.added_unique_first
+    let fb0 = tok.added_single_byte
+    let fb1 = tok.added_second_byte
+    while at < end {
+        at = find_next_added_candidate(b, at, end, uc, fb0, fb1, m0, m1, m2, m3)
+        if at >= end {
+            break
+        }
+        let cur = b[at]
+        if cur == 32 && tok.added_space_requires_double && (at + 1 >= end || b[at + 1] != 32) {
+            at = at + 1
+            continue
+        }
+        if match_added_at(tok.added_tokens, tok.added_by_first[cur.to_u64()], b, seg_start, at, end) is .Some(m) {
+            let def = tok.added_tokens[m.start]
+            let left_end = if def.lstrip {
+                strip_ws_right(text, seg_start, at)
+            } else {
+                at
+            }
+            if left_end > seg_start {
+                encode_segment(mut tok, text, b, seg_start, left_end, first_seg, mut out)
+                first_seg = false
+            }
+            out.push(def.id)
+            let right_start = if def.rstrip {
+                strip_ws_left(text, m.end, end)
+            } else {
+                m.end
+            }
+            at = right_start
+            seg_start = at
+            first_seg = false
+            continue
+        }
+        at = at + 1
+    }
+    if seg_start < end {
+        encode_segment(mut tok, text, b, seg_start, end, first_seg, mut out)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Lock-free multi-core parallel encoding (std.tasks.par_map over PoolTasks)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn encode_pretoken_local(
+    tok: BigaTokenizer,
+    text: str,
+    b: [u8],
+    start: u64,
+    end: u64,
+    mut short_cache: ShortPretokenCache,
+    mut long_cache: Map<str, Span>,
+    mut token_arena: Vec<u32>,
+    mut symbol_scratch: Vec<u32>,
+    mut scratch: MergeScratch,
+) -> CacheHit {
+    let byte_len = end - start
+    if byte_len <= 15 {
+        let key = pack_short_key_bytes(b, start, end)
+        if tok.short_cache.lookup(key) is .Some(shared_hit) {
+            if ((shared_hit.val >> 60) & 7) > 0 {
+                return shared_hit
+            }
+        }
+        if short_cache.lookup(key) is .Some(hit) {
+            return hit
+        }
+        let hit = encode_uncached_local(tok, text, b, start, end, mut symbol_scratch, mut scratch, mut token_arena)
+        let _ = short_cache.insert(key, hit)
+        return hit
+    }
+    let slice = text[start..end].clone()
+    if long_cache.lookup(slice) is .Some(span) {
+        return pack_arena_hit(span.start.to_u32(), span.end.to_u32())
+    }
+    let hit = encode_uncached_local(tok, text, b, start, end, mut symbol_scratch, mut scratch, mut token_arena)
+    let inline_n = (hit.val >> 60) & 7
+    if inline_n > 0 {
+        let offset = token_arena.len()
+        for i in 0..symbol_scratch.len() {
+            token_arena.push(symbol_scratch[i])
+        }
+        long_cache.insert(move slice, Span { start: offset, end: inline_n })
+    } else {
+        let offset = hit.ext & 4294967295
+        let len = hit.ext >> 32
+        long_cache.insert(move slice, Span { start: offset, end: len })
+    }
+    hit
+}
+
+@overflow(wrap)
+priv fn encode_uncached_local(
+    tok: BigaTokenizer,
+    text: str,
+    b: [u8],
+    start: u64,
+    end: u64,
+    mut symbol_scratch: Vec<u32>,
+    mut scratch: MergeScratch,
+    mut token_arena: Vec<u32>,
+) -> CacheHit {
+    if tok.ignore_merges {
+        let raw_slice = text[start..end]
+        if tok.whole_word_vocab.lookup(raw_slice) is .Some(wid) {
+            symbol_scratch.clear()
+            symbol_scratch.push(wid)
+            return pack_inline_hit(symbol_scratch)
+        }
+    }
+    symbol_scratch.clear()
+    for i in start..end {
+        symbol_scratch.push(tok.byte_to_id[b[i].to_u64()])
+    }
+    bpe_merge(tok.table, mut symbol_scratch, mut scratch)
+    let len = symbol_scratch.len()
+    if len <= 4 {
+        return pack_inline_hit(symbol_scratch)
+    }
+    let offset = token_arena.len()
+    for i in 0..len {
+        token_arena.push(symbol_scratch[i])
+    }
+    pack_arena_hit(offset.to_u32(), len.to_u32())
+}
+
+priv fn encode_chunk_local(
+    tok: BigaTokenizer,
+    text: str,
+    start: u64,
+    end: u64,
+    is_first_chunk: bool,
+) -> Vec<u32> {
+    if tok.nfc_normalize && has_combining_marks(text, start, end) {
+        let norm = apply_nfc_slice(text, start, end)
+        return encode_chunk_local_raw(tok, norm, 0, norm.len(), is_first_chunk)
+    }
+    encode_chunk_local_raw(tok, text, start, end, is_first_chunk)
+}
+
+@overflow(wrap)
+priv fn encode_chunk_local_raw(
+    tok: BigaTokenizer,
+    text: str,
+    start: u64,
+    end: u64,
+    is_first_chunk: bool,
+) -> Vec<u32> {
+    let b: [u8] = text
+    let short_cache = ShortPretokenCache.new(9)
+    let long_cache: Map<str, Span> = Map.new()
+    let token_arena: Vec<u32> = Vec.with_capacity(256)
+    let symbol_scratch: Vec<u32> = Vec.with_capacity(64)
+    let scratch = MergeScratch.new()
+    let out: Vec<u32> = Vec.with_capacity((end - start) / 3 + 16)
+
+    if tok.added_tokens.is_empty() {
+        encode_segment_local(
+            tok, text, b, start, end, is_first_chunk,
+            mut short_cache, mut long_cache, mut token_arena, mut symbol_scratch, mut scratch, mut out,
+        )
+        return out
+    }
+    let seg_start = start
+    let at = start
+    let first_seg = is_first_chunk
+    let m0 = tok.added_mask0
+    let m1 = tok.added_mask1
+    let m2 = tok.added_mask2
+    let m3 = tok.added_mask3
+    let uc = tok.added_unique_first
+    let fb0 = tok.added_single_byte
+    let fb1 = tok.added_second_byte
+    while at < end {
+        at = find_next_added_candidate(b, at, end, uc, fb0, fb1, m0, m1, m2, m3)
+        if at >= end {
+            break
+        }
+        let cur = b[at]
+        if cur == 32 && tok.added_space_requires_double && (at + 1 >= end || b[at + 1] != 32) {
+            at = at + 1
+            continue
+        }
+        if match_added_at(tok.added_tokens, tok.added_by_first[cur.to_u64()], b, seg_start, at, end) is .Some(m) {
+            let def = tok.added_tokens[m.start]
+            let left_end = if def.lstrip { strip_ws_right(text, seg_start, at) } else { at }
+            if left_end > seg_start {
+                encode_segment_local(
+                    tok, text, b, seg_start, left_end, first_seg,
+                    mut short_cache, mut long_cache, mut token_arena, mut symbol_scratch, mut scratch, mut out,
+                )
+                first_seg = false
+            }
+            out.push(def.id)
+            let right_start = if def.rstrip { strip_ws_left(text, m.end, end) } else { m.end }
+            at = right_start
+            seg_start = at
+            first_seg = false
+            continue
+        }
+        at = at + 1
+    }
+    if seg_start < end {
+        encode_segment_local(
+            tok, text, b, seg_start, end, first_seg,
+            mut short_cache, mut long_cache, mut token_arena, mut symbol_scratch, mut scratch, mut out,
+        )
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn encode_segment_local(
+    tok: BigaTokenizer,
+    text: str,
+    b: [u8],
+    start: u64,
+    end: u64,
+    is_first: bool,
+    mut short_cache: ShortPretokenCache,
+    mut long_cache: Map<str, Span>,
+    mut token_arena: Vec<u32>,
+    mut symbol_scratch: Vec<u32>,
+    mut scratch: MergeScratch,
+    mut out: Vec<u32>,
+) {
+    if tok.is_sentencepiece {
+        encode_sentencepiece_segment_with_cache(
+            tok.table,
+            tok.byte_to_id,
+            tok.char_to_id,
+            tok.prepend_scheme,
+            tok.unk_id,
+            tok.sp_split_metaspace,
+            tok.short_cache,
+            true,
+            text, b, start, end, is_first,
+            mut short_cache, mut token_arena, mut symbol_scratch, mut scratch, mut out,
+        )
+        return
+    }
+    let at = start
+    while at < end {
+        if tok.scheme == .NemotronRightAligned && is_digit_at(text, at) {
+            let run = scan_digit_run(text, at, end)
+            let rem = run.start % 3
+            let first = if rem == 0 { 3 } else { rem }
+            let next = scan_digits_n(text, at, run.end, first)
+            let hit = encode_pretoken_local(
+                tok, text, b, at, next,
+                mut short_cache, mut long_cache, mut token_arena, mut symbol_scratch, mut scratch,
+            )
+            append_hit_tokens(hit, token_arena, mut out)
+            at = next
+            while at < run.end {
+                let g_end = scan_digits_n(text, at, run.end, 3)
+                let g_hit = encode_pretoken_local(
+                    tok, text, b, at, g_end,
+                    mut short_cache, mut long_cache, mut token_arena, mut symbol_scratch, mut scratch,
+                )
+                append_hit_tokens(g_hit, token_arena, mut out)
+                at = g_end
+            }
+            continue
+        }
+        let next = advance_pretoken(tok.scheme, text, at, end)
+        let hit = encode_pretoken_local(
+            tok, text, b, at, next,
+            mut short_cache, mut long_cache, mut token_arena, mut symbol_scratch, mut scratch,
+        )
+        append_hit_tokens(hit, token_arena, mut out)
+        at = next
+    }
+}
+
+priv fn is_ascii_alpha_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn find_safe_split_point(b: [u8], target: u64, end: u64) -> u64 {
+    // Universal lossless split point across ALL 10 ByteLevel BPE schemes + SentencePiece:
+    // split right before `' '` when surrounded by ASCII letters (`<letter> <letter>`).
+    // The left chunk ends on a letter (so `\s+(?!\S)` never fires at chunk EOF) and the
+    // right chunk starts with `" <letter>"` (a clean word pretoken in every scheme).
+    let at = if target > 0 { target } else { 1 }
+    while at + 1 < end {
+        if b[at] == ' ' && is_ascii_alpha_byte(b[at - 1]) && is_ascii_alpha_byte(b[at + 1]) {
+            return at
+        }
+        at = at + 1
+    }
+    end
+}
+
+pub fn BigaTokenizer.encode_parallel(
+    mut tok: BigaTokenizer,
+    text: str,
+) -> Vec<u32> needs { std.tasks.Tasks } {
+    let width = std.tasks.Tasks.width()
+    let n = text.len()
+    let can_split_sp = !tok.is_sentencepiece || tok.sp_split_metaspace
+    if width <= 1 || n < 65536 || tok.added_has_newline || !can_split_sp {
+        return tok.encode(text)
+    }
+    let b: [u8] = text
+    // If shared cache is still cold, warm it on the first ~256 KB slice so all parallel
+    // workers immediately enjoy ~98%+ lock-free L1/L2 cache hits on the rest of the text.
+    let prefix_ids: Vec<u32> = []
+    let body_start: u64 = 0
+    if tok.short_cache.count < 256 && n >= 524288 {
+        let warm_end = find_safe_split_point(b, 262144, n)
+        if warm_end < n {
+            prefix_ids = tok.encode_range(text, 0, warm_end)
+            body_start = warm_end
+        }
+    }
+    let rem = n - body_start
+    let num_chunks = width
+    let step = rem / num_chunks
+    let spans: Vec<Span> = Vec.with_capacity(num_chunks)
+    let cur = body_start
+    for ci in 0..num_chunks {
+        if cur >= n {
+            break
+        }
+        let target = if ci + 1 == num_chunks { n } else { cur + step }
+        let split = if target >= n { n } else { find_safe_split_point(b, target, n) }
+        if split > cur {
+            spans.push(Span { start: cur, end: split })
+            cur = split
+        }
+    }
+    if spans.is_empty() {
+        return prefix_ids
+    }
+    if spans.len() == 1 && prefix_ids.is_empty() {
+        return tok.encode(text)
+    }
+    let results = std.tasks.par_map(spans, |sp| {
+        encode_chunk_local(tok, text, sp.start, sp.end, sp.start == 0)
+    })
+    let total = prefix_ids.len()
+    for i in 0..results.len() {
+        total = total + results[i].len()
+    }
+    let out: Vec<u32> = Vec.with_capacity(total)
+    append_u32_vec(mut out, prefix_ids)
+    for i in 0..results.len() {
+        append_u32_vec(mut out, results[i])
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn append_u32_vec(mut out: Vec<u32>, src: Vec<u32>) {
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        out.push(src[i])
+        i = i + 1
+    }
+}
+
+pub fn BigaTokenizer.encode(mut tok: BigaTokenizer, text: str) -> Vec<u32> {
+    tok.encode_range(text, 0, text.len())
+}
+
+pub fn BigaTokenizer.encode_batch(mut tok: BigaTokenizer, texts: Vec<str>) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = Vec.with_capacity(texts.len())
+    for i in 0..texts.len() {
+        out.push(tok.encode(texts[i]))
+    }
+    out
+}
+
+pub fn BigaTokenizer.count(mut tok: BigaTokenizer, text: str) -> u64 {
+    if !tok.added_tokens.is_empty() || tok.is_sentencepiece || tok.nfc_normalize {
+        return tok.encode(text).len()
+    }
+    let b: [u8] = text
+    let total: u64 = 0
+    let at: u64 = 0
+    let end = text.len()
+    while at < end {
+        let next = advance_pretoken(tok.scheme, text, at, end)
+        let hit = encode_pretoken_hit(mut tok, text, b, at, next)
+        total = total + hit_token_count(hit)
+        at = next
+    }
+    total
+}
+
+pub fn BigaTokenizer.decode_bytes(tok: BigaTokenizer, ids: Vec<u32>) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.with_capacity(ids.len() * 4)
+    for i in 0..ids.len() {
+        let id = ids[i].to_u64()
+        if id >= tok.vocab_bytes.len() || !tok.vocab_defined[id] {
+            fail Error.Decode { message: "token id out of vocabulary range" }
+        }
+        let bs = tok.vocab_bytes[id]
+        for j in 0..bs.len() {
+            out.push(bs[j])
+        }
+    }
+    if tok.is_sentencepiece {
+        // Convert U+2581 (0xE2 0x96 0x81) -> ASCII space and strip prepended leading space
+        let sp: Vec<u8> = Vec.with_capacity(out.len())
+        let i: u64 = 0
+        while i < out.len() {
+            if i + 2 < out.len() && out[i] == 226 && out[i + 1] == 150 && out[i + 2] == 129 {
+                sp.push(' ')
+                i = i + 3
+            } else {
+                sp.push(out[i])
+                i = i + 1
+            }
+        }
+        if tok.prepend_scheme != .Never && !sp.is_empty() && sp[0] == ' ' {
+            let trimmed: Vec<u8> = Vec.with_capacity(sp.len() - 1)
+            for k in 1..sp.len() {
+                trimmed.push(sp[k])
+            }
+            return trimmed
+        }
+        return sp
+    }
+    out
+}
+
+pub fn BigaTokenizer.decode(tok: BigaTokenizer, ids: Vec<u32>) -> str fails { Error } {
+    let bs = tok.decode_bytes(ids)?
+    try {
+        std.text.from_utf8(bs)?
+    } catch {
+        std.Malformed { .. } => fail Error.Decode { message: "decoded bytes are not valid UTF-8" },
+    }
+}
+
+pub fn BigaTokenizer.add_added_token(mut tok: BigaTokenizer, def: AddedTokenDef) {
+    let bs = str_to_bytes(def.content)
+    while tok.vocab_bytes.len() <= def.id.to_u64() {
+        tok.vocab_bytes.push([])
+        tok.vocab_defined.push(false)
+    }
+    if !tok.vocab_defined[def.id.to_u64()] {
+        tok.vocab_bytes[def.id.to_u64()] = move bs
+        tok.vocab_defined[def.id.to_u64()] = true
+    }
+    let idx = tok.added_tokens.len()
+    if !def.content.is_empty() {
+        let fb = def.content.byte(0).to_u64()
+        let was_empty = tok.added_by_first[fb].is_empty()
+        if was_empty {
+            if tok.added_unique_first == 0 {
+                tok.added_single_byte = fb.to_u8()
+            } else if tok.added_unique_first == 1 {
+                tok.added_second_byte = fb.to_u8()
+            }
+            tok.added_unique_first = tok.added_unique_first + 1
+        }
+        if fb < 64 {
+            tok.added_mask0 = tok.added_mask0 | (1u64 << fb)
+        } else if fb < 128 {
+            tok.added_mask1 = tok.added_mask1 | (1u64 << (fb - 64))
+        } else if fb < 192 {
+            tok.added_mask2 = tok.added_mask2 | (1u64 << (fb - 128))
+        } else {
+            tok.added_mask3 = tok.added_mask3 | (1u64 << (fb - 192))
+        }
+        tok.added_by_first[fb].push(idx)
+        if fb == 32 {
+            if def.content.len() < 2 || def.content.byte(1) != 32 {
+                tok.added_space_requires_double = false
+            }
+        }
+        for i in 0..def.content.len() {
+            if def.content.byte(i) == '\n' {
+                tok.added_has_newline = true
+            }
+        }
+    }
+    tok.added_tokens.push(AddedTokenDef {
+        content: def.content.clone(),
+        id: def.id,
+        special: def.special,
+        lstrip: def.lstrip,
+        rstrip: def.rstrip,
+        single_word: def.single_word,
+    })
+}
+
+pub fn BigaTokenizer.add_special_token(mut tok: BigaTokenizer, content: str, id: u32) {
+    tok.add_added_token(AddedTokenDef {
+        content: content.clone(),
+        id,
+        special: true,
+        lstrip: false,
+        rstrip: false,
+        single_word: false,
+    })
+}
+
+pub fn BigaTokenizer.set_max_cache_bytes(mut tok: BigaTokenizer, max_bytes: u64) {
+    let target = max_bytes / 32
+    let slots: u64 = 16
+    while slots * 2 <= target {
+        slots = slots * 2
+    }
+    tok.short_cache.max_slots = slots
+    let long_cap = max_bytes / 128
+    tok.max_long_entries = if long_cap >= 8 { long_cap } else { 8 }
+}
+
+pub fn BigaTokenizer.clear_cache(mut tok: BigaTokenizer) {
+    tok.short_cache.clear()
+    tok.token_arena.clear()
+    tok.long_cache = Map.new()
+}
+
+pub fn BigaTokenizer.cache_entries(tok: BigaTokenizer) -> u64 {
+    tok.short_cache.count
+}
+
+pub fn BigaTokenizer.cache_generations(tok: BigaTokenizer) -> u64 {
+    tok.short_cache.generations
+}
+
+pub fn BigaTokenizer.vocab_size(tok: BigaTokenizer) -> u64 {
+    tok.vocab_bytes.len()
+}
+
+// ---------------------------------------------------------------------------
+// Shared tiktoken (ID-as-rank) vocab -> BigaTokenizer builder
+// ---------------------------------------------------------------------------
+
+priv fn build_from_vocab_entries(
+    entries_bytes: Vec<Vec<u8>>,
+    entries_rank: Vec<u32>,
+    max_rank: u64,
+    scheme: PretokenizerType,
+    move added: Vec<AddedTokenDef>,
+) -> BigaTokenizer fails { Error } {
+    if entries_bytes.is_empty() {
+        fail Error.Vocab { message: "empty vocabulary" }
+    }
+    let vocab_len = max_rank + 1
+    let vocab_bytes: Vec<Vec<u8>> = Vec.with_capacity(vocab_len)
+    let vocab_defined: Vec<bool> = Vec.with_capacity(vocab_len)
+    for _ in 0..vocab_len {
+        vocab_bytes.push([])
+        vocab_defined.push(false)
+    }
+    let byte_to_id: Vec<u32> = Vec.with_capacity(256)
+    for _ in 0..256 {
+        byte_to_id.push(NO_MERGE)
+    }
+    let vocab_inv: Map<str, u32> = Map.new()
+    for i in 0..entries_bytes.len() {
+        let bs = entries_bytes[i].clone()
+        let r = entries_rank[i]
+        if bs.len() == 1 && byte_to_id[bs[0].to_u64()] == NO_MERGE {
+            byte_to_id[bs[0].to_u64()] = r
+        }
+        let k = make_byte_key(bs)
+        vocab_inv.insert(move k, r)
+        vocab_bytes[r.to_u64()] = move bs
+        vocab_defined[r.to_u64()] = true
+    }
+    for b in 0..256u64 {
+        if byte_to_id[b] == NO_MERGE {
+            fail Error.Vocab { message: "vocabulary is missing a single-byte token" }
+        }
+    }
+    let rules: Vec<MergeRule> = []
+    for id in 0..vocab_len {
+        let bs = vocab_bytes[id]
+        if bs.len() < 2 {
+            continue
+        }
+        for split in 1..bs.len() {
+            let left_bs = bs.slice(0, split)
+            let right_bs = bs.slice(split, bs.len())
+            let lk = make_byte_key(left_bs)
+            let rk = make_byte_key(right_bs)
+            if vocab_inv.lookup(lk) is .Some(lid) && vocab_inv.lookup(rk) is .Some(rid) {
+                if lid.to_u64() < id && rid.to_u64() < id {
+                    rules.push(MergeRule {
+                        left: lid,
+                        right: rid,
+                        rank: id.to_u32(),
+                        merged: id.to_u32(),
+                    })
+                }
+            }
+        }
+    }
+    let table = PairRankTable.build(rules)
+    let tok = BigaTokenizer {
+        scheme,
+        table: move table,
+        byte_to_id: move byte_to_id,
+        vocab_bytes: move vocab_bytes,
+        vocab_defined: move vocab_defined,
+        whole_word_vocab: Map.new(),
+        ignore_merges: false,
+        is_sentencepiece: false,
+        sp_split_metaspace: false,
+        nfc_normalize: false,
+        prepend_scheme: .Never,
+        unk_id: NO_MERGE,
+        char_to_id: Map.new(),
+        token_arena: [],
+        short_cache: ShortPretokenCache.new(10),
+        long_cache: Map.new(),
+        max_long_entries: 0,
+        scratch: MergeScratch.new(),
+        symbol_scratch: [],
+        added_tokens: [],
+        added_mask0: 0,
+        added_mask1: 0,
+        added_mask2: 0,
+        added_mask3: 0,
+        added_single_byte: 0,
+        added_second_byte: 0,
+        added_unique_first: 0,
+        added_by_first: new_first_byte_buckets(),
+        added_space_requires_double: true,
+        added_has_newline: false,
+    }
+    for i in 0..added.len() {
+        tok.add_added_token(added[i])
+    }
+    tok
+}
+
+// ---------------------------------------------------------------------------
+// .tiktoken loader (`<base64> <rank>` per line)
+// ---------------------------------------------------------------------------
+
+priv fn parse_u32_ascii(s: str) -> u32 fails { Error } {
+    if s.is_empty() {
+        fail Error.Vocab { message: "missing rank integer in tiktoken line" }
+    }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            fail Error.Vocab { message: "invalid rank integer in tiktoken line" }
+        }
+        acc = acc * 10 + (b - '0').to_u64()
+        if acc >= 4294967295 {
+            fail Error.Vocab { message: "rank overflows u32" }
+        }
+    }
+    acc.to_u32()
+}
+
+pub fn BigaTokenizer.from_tiktoken(
+    content: str,
+    scheme: PretokenizerType,
+) -> BigaTokenizer fails { Error } {
+    let entries_bytes: Vec<Vec<u8>> = []
+    let entries_rank: Vec<u32> = []
+    let max_rank: u64 = 0
+    let pos: u64 = 0
+    let n = content.len()
+    while pos < n {
+        let line_end = pos
+        while line_end < n && content.byte(line_end) != '\n' {
+            line_end = line_end + 1
+        }
+        let trim_end = line_end
+        if trim_end > pos && content.byte(trim_end - 1) == '\r' {
+            trim_end = trim_end - 1
+        }
+        if trim_end > pos {
+            let sp = pos
+            while sp < trim_end && content.byte(sp) != ' ' {
+                sp = sp + 1
+            }
+            if sp == trim_end {
+                fail Error.Vocab { message: "malformed tiktoken line (missing space)" }
+            }
+            let b64 = content[pos..sp]
+            let rank_str = content[(sp + 1)..trim_end]
+            let raw = try {
+                std.enc.base64_decode_vec(b64, .Standard)?
+            } catch {
+                std.Malformed { .. } => fail Error.Vocab { message: "invalid base64 in tiktoken line" },
+            }
+            let rank = parse_u32_ascii(rank_str)?
+            if rank.to_u64() > max_rank {
+                max_rank = rank.to_u64()
+            }
+            entries_bytes.push(move raw)
+            entries_rank.push(rank)
+        }
+        pos = if line_end < n { line_end + 1 } else { n }
+    }
+    build_from_vocab_entries(entries_bytes, entries_rank, max_rank, scheme, [])?
+}
+
+// ---------------------------------------------------------------------------
+// HuggingFace tokenizer.json loader (ByteLevel BPE + SentencePiece BPE)
+// ---------------------------------------------------------------------------
+
+priv fn build_gpt2_unicode_to_byte() -> Vec<u16> {
+    let map: Vec<u16> = Vec.with_capacity(324)
+    for _ in 0..324u64 {
+        map.push(512)
+    }
+    for b in 33..=126u64 {
+        map[b] = b.to_u16()
+    }
+    for b in 161..=172u64 {
+        map[b] = b.to_u16()
+    }
+    for b in 174..=255u64 {
+        map[b] = b.to_u16()
+    }
+    let next_cp: u64 = 256
+    for b in 0..256u64 {
+        if map[b] == 512 {
+            map[next_cp] = b.to_u16()
+            next_cp = next_cp + 1
+        }
+    }
+    map
+}
+
+priv fn decode_gpt2_token_str(s: str, u2b: Vec<u16>) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let cp = d.c.to_u64()
+        if cp >= u2b.len() || u2b[cp] == 512 {
+            return .None
+        }
+        out.push(u2b[cp].to_u8())
+        at = at + d.len
+    }
+    .Some(move out)
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        return .Some(b - '0')
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some(b - 'A' + 10)
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some(b - 'a' + 10)
+    }
+    .None
+}
+
+priv fn parse_byte_fallback(s: str) -> Option<u8> {
+    if s.len() == 6
+        && s.byte(0) == '<'
+        && s.byte(1) == '0'
+        && s.byte(2) == 'x'
+        && s.byte(5) == '>'
+    {
+        if hex_nibble(s.byte(3)) is .Some(hi) && hex_nibble(s.byte(4)) is .Some(lo) {
+            return .Some(hi * 16 + lo)
+        }
+    }
+    .None
+}
+
+@derive(std.Json)
+priv struct HfAddedToken {
+    id: u32,
+    content: str,
+    special: bool = false,
+    lstrip: bool = false,
+    rstrip: bool = false,
+    single_word: bool = false,
+}
+
+@derive(std.Json)
+priv struct HfPattern {
+    Regex: str = "",
+}
+
+@derive(std.Json)
+priv struct HfPreTokenizerChild {
+    r#type: str = "",
+    pattern: HfPattern = HfPattern {},
+    prepend_scheme: str = "",
+    add_prefix_space: bool = true,
+}
+
+@derive(std.Json)
+priv struct HfPreTokenizer {
+    r#type: str = "",
+    pattern: HfPattern = HfPattern {},
+    prepend_scheme: str = "",
+    add_prefix_space: bool = true,
+    pretokenizers: Vec<HfPreTokenizerChild> = [],
+}
+
+@derive(std.Json)
+priv struct HfNormalizer {
+    r#type: str = "",
+}
+
+@derive(std.Json)
+priv struct HfModelPairs {
+    vocab: Map<str, u32>,
+    merges: Vec<Vec<str>> = [],
+    byte_fallback: bool = false,
+    ignore_merges: bool = false,
+    unk_token: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct HfTokenizerJsonPairs {
+    added_tokens: Vec<HfAddedToken> = [],
+    normalizer: Option<HfNormalizer> = .None,
+    pre_tokenizer: Option<HfPreTokenizer> = .None,
+    model: HfModelPairs,
+}
+
+@derive(std.Json)
+priv struct HfModelLegacy {
+    vocab: Map<str, u32>,
+    merges: Vec<str> = [],
+    byte_fallback: bool = false,
+    ignore_merges: bool = false,
+    unk_token: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct HfTokenizerJsonLegacy {
+    added_tokens: Vec<HfAddedToken> = [],
+    normalizer: Option<HfNormalizer> = .None,
+    pre_tokenizer: Option<HfPreTokenizer> = .None,
+    model: HfModelLegacy,
+}
+
+priv fn parse_prepend_scheme(scheme_str: str, add_prefix: bool) -> PrependScheme {
+    if scheme_str == "never" {
+        return .Never
+    }
+    if scheme_str == "first" {
+        return .First
+    }
+    if scheme_str == "always" {
+        return .Always
+    }
+    if add_prefix { .Always } else { .Never }
+}
+
+priv fn detect_scheme_from_pretokenizer(pt: HfPreTokenizer, byte_fallback: bool) -> Option<PretokenizerType> {
+    if byte_fallback || pt.r#type == "Metaspace" {
+        return .Some(.SentencePiece)
+    }
+    if pt.r#type == "Split" && !pt.pattern.Regex.is_empty() {
+        return PretokenizerType.from_split_regex(pt.pattern.Regex)
+    }
+    if pt.r#type == "Sequence" {
+        let splits: Vec<str> = []
+        let has_metaspace = false
+        for i in 0..pt.pretokenizers.len() {
+            let child = pt.pretokenizers[i]
+            if child.r#type == "Metaspace" {
+                has_metaspace = true
+            }
+            if child.r#type == "Split" && !child.pattern.Regex.is_empty() {
+                splits.push(child.pattern.Regex.clone())
+            }
+        }
+        if has_metaspace {
+            return .Some(.SentencePiece)
+        }
+        if !splits.is_empty() {
+            return PretokenizerType.from_split_regexes(splits)
+        }
+    }
+    .None
+}
+
+priv fn detect_prepend_from_pretokenizer(pt: HfPreTokenizer) -> PrependScheme {
+    if pt.r#type == "Metaspace" {
+        return parse_prepend_scheme(pt.prepend_scheme, pt.add_prefix_space)
+    }
+    if pt.r#type == "Sequence" {
+        for i in 0..pt.pretokenizers.len() {
+            let child = pt.pretokenizers[i]
+            if child.r#type == "Metaspace" {
+                return parse_prepend_scheme(child.prepend_scheme, child.add_prefix_space)
+            }
+        }
+    }
+    .Always
+}
+
+priv fn token_has_internal_metaspace(k: str) -> bool {
+    // Returns true if `k` contains a non-▁ byte followed by ▁ (0xE2 0x96 0x81)
+    let b: [u8] = k
+    let n = b.len()
+    let seen_non_meta = false
+    let i: u64 = 0
+    while i < n {
+        if i + 2 < n && b[i] == 226 && b[i + 1] == 150 && b[i + 2] == 129 {
+            if seen_non_meta {
+                return true
+            }
+            i = i + 3
+            continue
+        }
+        seen_non_meta = true
+        i = i + 1
+    }
+    false
+}
+
+priv fn build_hf_tokenizer(
+    vocab: Map<str, u32>,
+    merge_lefts: Vec<str>,
+    merge_rights: Vec<str>,
+    byte_fallback: bool,
+    ignore_merges: bool,
+    unk_token: Option<str>,
+    added_raw: Vec<HfAddedToken>,
+    norm: Option<HfNormalizer>,
+    pt: HfPreTokenizer,
+    scheme_override: Option<PretokenizerType>,
+) -> BigaTokenizer fails { Error } {
+    let detected = detect_scheme_from_pretokenizer(pt, byte_fallback)
+    let scheme: PretokenizerType = match scheme_override {
+        .Some(s) => s,
+        .None => match detected {
+            .Some(s) => s,
+            .None => PretokenizerType.Gpt2,
+        },
+    }
+    let is_sp = scheme == .SentencePiece || byte_fallback
+    let prepend = if is_sp { detect_prepend_from_pretokenizer(pt) } else { PrependScheme.Never }
+
+    let added: Vec<AddedTokenDef> = []
+    let added_special_ids: Map<u32, bool> = Map.new()
+    for i in 0..added_raw.len() {
+        let a = added_raw[i]
+        added_special_ids.insert(a.id, a.special)
+        added.push(AddedTokenDef {
+            content: a.content.clone(),
+            id: a.id,
+            special: a.special,
+            lstrip: a.lstrip,
+            rstrip: a.rstrip,
+            single_word: a.single_word,
+        })
+    }
+
+    let keys = vocab.keys_view()
+    if keys.is_empty() {
+        fail Error.Vocab { message: "empty HuggingFace vocabulary" }
+    }
+    let max_id: u64 = 0
+    for i in 0..keys.len() {
+        if vocab.lookup(keys[i]) is .Some(id) {
+            if id.to_u64() > max_id {
+                max_id = id.to_u64()
+            }
+        }
+    }
+    let vocab_len = max_id + 1
+    let vocab_bytes: Vec<Vec<u8>> = Vec.with_capacity(vocab_len)
+    let vocab_defined: Vec<bool> = Vec.with_capacity(vocab_len)
+    for _ in 0..vocab_len {
+        vocab_bytes.push([])
+        vocab_defined.push(false)
+    }
+    let byte_to_id: Vec<u32> = Vec.with_capacity(256)
+    for _ in 0..256 {
+        byte_to_id.push(NO_MERGE)
+    }
+    let whole_word_vocab: Map<str, u32> = Map.new()
+    let char_to_id: Map<str, u32> = Map.new()
+    let u2b = build_gpt2_unicode_to_byte()
+
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if vocab.lookup(k) is .Some(id) {
+            if is_sp {
+                if parse_byte_fallback(k) is .Some(fb) {
+                    if byte_to_id[fb.to_u64()] == NO_MERGE {
+                        byte_to_id[fb.to_u64()] = id
+                    }
+                    vocab_bytes[id.to_u64()] = [fb]
+                    vocab_defined[id.to_u64()] = true
+                } else {
+                    let raw = str_to_bytes(k)
+                    vocab_bytes[id.to_u64()] = move raw
+                    vocab_defined[id.to_u64()] = true
+                    if !k.is_empty() {
+                        let d = std.text.decode_char(k, 0)
+                        if d.len == k.len() {
+                            char_to_id.insert(k.clone(), id)
+                        }
+                    }
+                }
+            } else {
+                if decode_gpt2_token_str(k, u2b) is .Some(raw) {
+                    if added_special_ids.lookup(id) is .Some(true) && raw.len() != 1 {
+                        continue
+                    }
+                    if raw.len() == 1 && byte_to_id[raw[0].to_u64()] == NO_MERGE {
+                        byte_to_id[raw[0].to_u64()] = id
+                    }
+                    if ignore_merges {
+                        let raw_opt: Option<str> = try {
+                            let s = std.text.from_utf8(raw)?
+                            Option.Some(move s)
+                        } catch {
+                            std.Malformed { .. } => Option.None,
+                        }
+                        if raw_opt is .Some(raw_s) {
+                            whole_word_vocab.insert(move raw_s, id)
+                        }
+                    }
+                    vocab_bytes[id.to_u64()] = move raw
+                    vocab_defined[id.to_u64()] = true
+                }
+            }
+        }
+    }
+
+    if !is_sp {
+        // Every valid UTF-8 byte (0..192 and 194..245) must exist; the 13 impossible
+        // UTF-8 bytes (0xC0, 0xC1, 0xF5..0xFF) are legitimately omitted by models like ModernBERT.
+        for b in 0..256u64 {
+            let valid_utf8_byte = b < 192 || (b >= 194 && b <= 244)
+            if valid_utf8_byte && byte_to_id[b] == NO_MERGE {
+                fail Error.Vocab { message: "vocabulary is missing a single-byte token" }
+            }
+        }
+    }
+
+    let rules: Vec<MergeRule> = Vec.with_capacity(merge_lefts.len())
+    for i in 0..merge_lefts.len() {
+        let a = merge_lefts[i]
+        let b = merge_rights[i]
+        if vocab.lookup(a) is .Some(lid) && vocab.lookup(b) is .Some(rid) {
+            let combined = "$a$b"
+            if vocab.lookup(combined) is .Some(mid) {
+                rules.push(MergeRule {
+                    left: lid,
+                    right: rid,
+                    rank: i.to_u32(),
+                    merged: mid,
+                })
+            }
+        }
+    }
+
+    let unk_id: u32 = match unk_token {
+        .Some(ut) => match vocab.lookup(ut) {
+            .Some(uid) => uid,
+            .None => NO_MERGE,
+        },
+        .None => NO_MERGE,
+    }
+    let nfc_normalize = match norm {
+        .Some(nr) => nr.r#type == "NFC",
+        .None => false,
+    }
+    let sp_split_metaspace = false
+    if is_sp {
+        sp_split_metaspace = true
+        for i in 0..keys.len() {
+            if token_has_internal_metaspace(keys[i]) {
+                sp_split_metaspace = false
+                break
+            }
+        }
+    }
+    let table = PairRankTable.build(rules)
+    let tok = BigaTokenizer {
+        scheme,
+        table: move table,
+        byte_to_id: move byte_to_id,
+        vocab_bytes: move vocab_bytes,
+        vocab_defined: move vocab_defined,
+        whole_word_vocab: move whole_word_vocab,
+        ignore_merges,
+        is_sentencepiece: is_sp,
+        sp_split_metaspace,
+        nfc_normalize,
+        prepend_scheme: prepend,
+        unk_id,
+        char_to_id: move char_to_id,
+        token_arena: [],
+        short_cache: ShortPretokenCache.new(10),
+        long_cache: Map.new(),
+        max_long_entries: 0,
+        scratch: MergeScratch.new(),
+        symbol_scratch: [],
+        added_tokens: [],
+        added_mask0: 0,
+        added_mask1: 0,
+        added_mask2: 0,
+        added_mask3: 0,
+        added_single_byte: 0,
+        added_second_byte: 0,
+        added_unique_first: 0,
+        added_by_first: new_first_byte_buckets(),
+        added_space_requires_double: true,
+        added_has_newline: false,
+    }
+    for i in 0..added.len() {
+        tok.add_added_token(added[i])
+    }
+    tok
+}
+
+priv fn load_hf_json_inner(
+    content: str,
+    scheme_override: Option<PretokenizerType>,
+) -> BigaTokenizer fails { Error } {
+    let pair_result: Option<HfTokenizerJsonPairs> = try {
+        let p = std.json.decode<HfTokenizerJsonPairs>(content)?
+        Option.Some(move p)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    if pair_result is .Some(parsed) {
+        let lefts: Vec<str> = Vec.with_capacity(parsed.model.merges.len())
+        let rights: Vec<str> = Vec.with_capacity(parsed.model.merges.len())
+        for i in 0..parsed.model.merges.len() {
+            let pair = parsed.model.merges[i]
+            if pair.len() == 2 {
+                lefts.push(pair[0].clone())
+                rights.push(pair[1].clone())
+            }
+        }
+        let pt = match parsed.pre_tokenizer {
+            .Some(p) => p,
+            .None => HfPreTokenizer {},
+        }
+        return build_hf_tokenizer(
+            parsed.model.vocab,
+            lefts,
+            rights,
+            parsed.model.byte_fallback,
+            parsed.model.ignore_merges,
+            parsed.model.unk_token,
+            parsed.added_tokens,
+            parsed.normalizer,
+            pt,
+            scheme_override,
+        )?
+    }
+    let parsed = try {
+        std.json.decode<HfTokenizerJsonLegacy>(content)?
+    } catch {
+        std.json.Bad { .. } => fail Error.Vocab { message: "failed to parse HuggingFace tokenizer.json" },
+    }
+    let lefts: Vec<str> = Vec.with_capacity(parsed.model.merges.len())
+    let rights: Vec<str> = Vec.with_capacity(parsed.model.merges.len())
+    for i in 0..parsed.model.merges.len() {
+        let line = parsed.model.merges[i]
+        let sp: u64 = 0
+        while sp < line.len() && line.byte(sp) != ' ' {
+            sp = sp + 1
+        }
+        if sp < line.len() {
+            lefts.push(line[0..sp].clone())
+            rights.push(line[(sp + 1)..line.len()].clone())
+        }
+    }
+    let pt_legacy = match parsed.pre_tokenizer {
+        .Some(p) => p,
+        .None => HfPreTokenizer {},
+    }
+    build_hf_tokenizer(
+        parsed.model.vocab,
+        lefts,
+        rights,
+        parsed.model.byte_fallback,
+        parsed.model.ignore_merges,
+        parsed.model.unk_token,
+        parsed.added_tokens,
+        parsed.normalizer,
+        pt_legacy,
+        scheme_override,
+    )?
+}
+
+pub fn BigaTokenizer.from_hf_json(
+    content: str,
+    scheme: PretokenizerType,
+) -> BigaTokenizer fails { Error } {
+    load_hf_json_inner(content, .Some(scheme))?
+}
+
+pub fn BigaTokenizer.from_hf_json_auto(content: str) -> BigaTokenizer fails { Error } {
+    load_hf_json_inner(content, .None)?
+}
+
+// ---------------------------------------------------------------------------
+// Built-in GPT-2 starter vocabulary (zero external files required)
+// ---------------------------------------------------------------------------
+
+pub fn BigaTokenizer.builtin_gpt2() -> BigaTokenizer {
+    let merges: Vec<Vec<str>> = [
+        [" ", "t"], [" ", "a"], ["h", "e"], ["i", "n"], ["r", "e"], ["o", "n"],
+        [" t", "he"], ["e", "r"], [" ", "s"], ["a", "t"], [" ", "w"], [" ", "o"],
+        ["e", "n"], [" ", "c"], ["i", "t"], ["i", "s"], ["a", "n"], ["o", "r"],
+        ["e", "s"], [" ", "b"], ["e", "d"], [" ", "f"], ["in", "g"], [" ", "p"],
+        ["o", "u"], ["a", "l"], ["a", "r"], [" t", "o"], [" ", "m"], [" o", "f"],
+        [" ", "d"], [" ", "h"], ["an", "d"], [" ", "and"], ["i", "c"], ["a", "s"],
+        ["l", "e"], [" t", "h"], ["i", "on"], ["o", "m"], ["l", "l"], ["en", "t"],
+        [" ", "n"], [" ", "l"], ["s", "t"], [" ", "in"], ["v", "e"], [" ", "i"],
+        ["r", "o"], ["l", "y"], [" ", "g"], [" ", "e"], ["o", "t"], ["c", "o"],
+        [" ", "r"], ["u", "t"], ["t", "ion"], [" ", "is"], [" f", "or"], [" ", "u"],
+        [" th", "at"], [" w", "it"], [" wit", "h"], [" o", "n"], [" a", "s"],
+        [" ", "y"], ["i", "l"], ["a", "c"], ["c", "h"], ["u", "r"], ["s", "e"],
+        [" b", "e"], [" a", "t"], [" b", "y"], [" f", "ro"], [" fro", "m"],
+        [" o", "r"], [" a", "n"], [" th", "is"], [" a", "re"], [" w", "as"],
+        [" h", "a"], [" ha", "ve"], [" n", "ot"], [" y", "ou"], [" w", "e"],
+        [" c", "an"], [" w", "il"], [" wil", "l"], [" ", "v"], [" ", "k"],
+        ["m", "ent"], ["n", "es"], ["nes", "s"], ["a", "b"], ["ab", "le"],
+        ["'", "s"], ["'", "t"], ["'", "re"], ["'", "ve"], ["'", "ll"],
+        ["\n", "\n"], [" ", " "], ["  ", "  "], ["\r", "\n"],
+        ["he", "l"], ["hel", "l"], ["hell", "o"], [" ", "hello"],
+        ["w", "or"], ["wor", "l"], ["worl", "d"], [" ", "world"],
+        ["t", "o"], ["to", "k"], ["tok", "en"], [" ", "token"],
+    ]
+    let vocab_bytes: Vec<Vec<u8>> = Vec.with_capacity(256 + merges.len())
+    let vocab_defined: Vec<bool> = Vec.with_capacity(256 + merges.len())
+    let byte_to_id: Vec<u32> = Vec.with_capacity(256)
+    let vocab_inv: Map<str, u32> = Map.new()
+    for b in 0..256u64 {
+        let one: Vec<u8> = [b.to_u8()]
+        let k = make_byte_key(one)
+        vocab_inv.insert(move k, b.to_u32())
+        vocab_bytes.push(move one)
+        vocab_defined.push(true)
+        byte_to_id.push(b.to_u32())
+    }
+    let rules: Vec<MergeRule> = []
+    for i in 0..merges.len() {
+        let lbs = str_to_bytes(merges[i][0])
+        let rbs = str_to_bytes(merges[i][1])
+        let lk = make_byte_key(lbs)
+        let rk = make_byte_key(rbs)
+        if vocab_inv.lookup(lk) is .Some(lid) && vocab_inv.lookup(rk) is .Some(rid) {
+            let merged_bs: Vec<u8> = Vec.with_capacity(lbs.len() + rbs.len())
+            for j in 0..lbs.len() {
+                merged_bs.push(lbs[j])
+            }
+            for j in 0..rbs.len() {
+                merged_bs.push(rbs[j])
+            }
+            let mk = make_byte_key(merged_bs)
+            if vocab_inv.lookup(mk) is .None {
+                let id = vocab_bytes.len().to_u32()
+                vocab_inv.insert(move mk, id)
+                vocab_bytes.push(move merged_bs)
+                vocab_defined.push(true)
+                rules.push(MergeRule { left: lid, right: rid, rank: id, merged: id })
+            }
+        }
+    }
+    let table = PairRankTable.build(rules)
+    let tok = BigaTokenizer {
+        scheme: .Gpt2,
+        table: move table,
+        byte_to_id: move byte_to_id,
+        vocab_bytes: move vocab_bytes,
+        vocab_defined: move vocab_defined,
+        whole_word_vocab: Map.new(),
+        ignore_merges: false,
+        is_sentencepiece: false,
+        sp_split_metaspace: false,
+        nfc_normalize: false,
+        prepend_scheme: .Never,
+        unk_id: NO_MERGE,
+        char_to_id: Map.new(),
+        token_arena: [],
+        short_cache: ShortPretokenCache.new(10),
+        long_cache: Map.new(),
+        max_long_entries: 0,
+        scratch: MergeScratch.new(),
+        symbol_scratch: [],
+        added_tokens: [],
+        added_mask0: 0,
+        added_mask1: 0,
+        added_mask2: 0,
+        added_mask3: 0,
+        added_single_byte: 0,
+        added_second_byte: 0,
+        added_unique_first: 0,
+        added_by_first: new_first_byte_buckets(),
+        added_space_requires_double: true,
+        added_has_newline: false,
+    }
+    tok.add_special_token("<|endoftext|>", tok.vocab_size().to_u32())
+    tok
+}

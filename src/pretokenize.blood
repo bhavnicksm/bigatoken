@@ -1,0 +1,784 @@
+namespace bigatoken
+
+// Fast hand-rolled pretokenizers ported from GigaToken (all 10 ByteLevel BPE schemes + SentencePiece):
+// - Gpt2 (r50k/p50k):  '(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
+// - Gpt4 (cl100k):     (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+
+// - Qwen2:             (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+// - Qwen35:            Qwen2 with [\p{L}\p{M}]+ letter runs, marks excluded from punct runs
+// - Olmo3:             Qwen2 with \p{N}{1,3}
+// - DeepSeekV3:        3-stage Split Sequence: \p{N}{1,3}, CJK [\u4E00-\u9FA5\u3040-\u30FF]+, main regex
+// - O200k:             case-structured letter runs + contractions + \p{N}{1,3} + [\r\n/]* punct tail
+// - Nemotron:          o200k without contractions, single-digit \p{N}
+// - NemotronRightAligned: Nemotron with right-aligned 3-digit groups ("1|234|567")
+// - Kimi:              o200k with leading [\p{Han}]+ runs and no `/` tail absorption
+
+// Character classes:
+//   0 = Letter (\p{L})
+//   1 = Number (\p{N})
+//   2 = Whitespace (\s)
+//   3 = Other / Punctuation / Symbol ([^\s\p{L}\p{N}])
+
+priv fn is_ascii_letter(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_upper(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
+}
+
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+priv fn is_ascii_punct(b: u8) -> bool {
+    (b >= 33 && b <= 47)
+        || (b >= 58 && b <= 64)
+        || (b >= 91 && b <= 96)
+        || (b >= 123 && b <= 126)
+}
+
+priv fn is_unicode_ws(cp: u32) -> bool {
+    cp == 160
+        || cp == 5760
+        || (cp >= 8192 && cp <= 8202)
+        || cp == 8232
+        || cp == 8233
+        || cp == 8239
+        || cp == 8287
+        || cp == 12288
+}
+
+priv fn is_unicode_number(cp: u32) -> bool {
+    (cp >= 178 && cp <= 179)
+        || cp == 185
+        || (cp >= 188 && cp <= 190)
+        || (cp >= 1632 && cp <= 1641)
+        || (cp >= 1776 && cp <= 1785)
+        || (cp >= 2406 && cp <= 2415)
+        || (cp >= 65296 && cp <= 65305)
+}
+
+priv fn is_unicode_mark(cp: u32) -> bool {
+    (cp >= 768 && cp <= 879) || (cp >= 65024 && cp <= 65039)
+}
+
+priv fn is_han(cp: u32) -> bool {
+    (cp >= 13312 && cp <= 19903)
+        || (cp >= 19968 && cp <= 40959)
+        || (cp >= 63744 && cp <= 64255)
+        || (cp >= 131072 && cp <= 173791)
+}
+
+priv fn is_deepseek_cjk(cp: u32) -> bool {
+    (cp >= 19968 && cp <= 40869) || (cp >= 12352 && cp <= 12543)
+}
+
+priv fn is_unicode_letter(cp: u32) -> bool {
+    if (cp >= 192 && cp <= 214)
+        || (cp >= 216 && cp <= 246)
+        || (cp >= 248 && cp <= 687)
+        || (cp >= 880 && cp <= 1023)
+        || (cp >= 1024 && cp <= 1279)
+        || (cp >= 1424 && cp <= 1791)
+        || (cp >= 2304 && cp <= 2405)
+        || (cp >= 3584 && cp <= 3711)
+        || (cp >= 7680 && cp <= 8191)
+        || (cp >= 12352 && cp <= 12538)
+        || (cp >= 12540 && cp <= 12543)
+        || is_han(cp)
+        || (cp >= 44032 && cp <= 55203)
+    {
+        return true
+    }
+    false
+}
+
+priv fn unicode_class(cp: u32) -> u8 {
+    if is_unicode_ws(cp) {
+        return 2
+    }
+    if is_unicode_number(cp) {
+        return 1
+    }
+    if is_unicode_letter(cp) {
+        return 0
+    }
+    3
+}
+
+/// Returns Span { start: class (0..=3), end: byte_len }.
+priv fn class_at(text: str, at: u64) -> Span {
+    let b = text.byte(at)
+    if b < 128 {
+        let cls: u64 = if is_ascii_letter(b) {
+            0
+        } else if is_ascii_digit(b) {
+            1
+        } else if is_ascii_ws(b) {
+            2
+        } else {
+            3
+        }
+        return Span { start: cls, end: 1 }
+    }
+    let d = std.text.decode_char(text, at)
+    Span { start: unicode_class(d.c).to_u64(), end: d.len }
+}
+
+priv fn class_at_marks(text: str, at: u64, include_marks: bool) -> Span {
+    let b = text.byte(at)
+    if b < 128 {
+        return class_at(text, at)
+    }
+    let d = std.text.decode_char(text, at)
+    if include_marks && is_unicode_mark(d.c) {
+        return Span { start: 0, end: d.len }
+    }
+    Span { start: unicode_class(d.c).to_u64(), end: d.len }
+}
+
+priv fn is_han_at(text: str, at: u64) -> Span {
+    let b = text.byte(at)
+    if b < 128 {
+        return Span { start: 0, end: 1 }
+    }
+    let d = std.text.decode_char(text, at)
+    let flag: u64 = if is_han(d.c) { 1 } else { 0 }
+    Span { start: flag, end: d.len }
+}
+
+priv fn is_deepseek_cjk_at(text: str, at: u64) -> Span {
+    let b = text.byte(at)
+    if b < 128 {
+        return Span { start: 0, end: 1 }
+    }
+    let d = std.text.decode_char(text, at)
+    let flag: u64 = if is_deepseek_cjk(d.c) { 1 } else { 0 }
+    Span { start: flag, end: d.len }
+}
+
+priv fn scan_class(text: str, start: u64, end: u64, want: u64) -> u64 {
+    let at = start
+    while at < end {
+        let c = class_at(text, at)
+        if c.start != want {
+            break
+        }
+        at = at + c.end
+    }
+    at
+}
+
+priv fn scan_class_marks(text: str, start: u64, end: u64, want: u64, include_marks: bool) -> u64 {
+    let at = start
+    while at < end {
+        let c = class_at_marks(text, at, include_marks)
+        if c.start != want {
+            break
+        }
+        at = at + c.end
+    }
+    at
+}
+
+priv fn scan_digits_max(text: str, start: u64, end: u64, max_n: u64) -> u64 {
+    let at = start
+    let count: u64 = 0
+    while at < end && count < max_n {
+        let c = class_at(text, at)
+        if c.start != 1 {
+            break
+        }
+        at = at + c.end
+        count = count + 1
+    }
+    at
+}
+
+/// Scans a contiguous digit run starting at `start`, returning `Span { start: digit_count, end: run_end }`.
+pub fn scan_digit_run(text: str, start: u64, end: u64) -> Span {
+    let at = start
+    let total: u64 = 0
+    while at < end {
+        let c = class_at(text, at)
+        if c.start != 1 {
+            break
+        }
+        at = at + c.end
+        total = total + 1
+    }
+    Span { start: total, end: at }
+}
+
+/// Returns true when the codepoint at `pos` is a Unicode digit.
+pub fn is_digit_at(text: str, pos: u64) -> bool {
+    class_at(text, pos).start == 1
+}
+
+/// Advances up to `max_n` digits starting at `start` within `text[..end]`.
+pub fn scan_digits_n(text: str, start: u64, end: u64, max_n: u64) -> u64 {
+    scan_digits_max(text, start, end, max_n)
+}
+
+priv fn scan_digits_right_aligned(text: str, start: u64, end: u64) -> u64 {
+    let run = scan_digit_run(text, start, end)
+    let rem = run.start % 3
+    let take = if rem == 0 { 3 } else { rem }
+    scan_digits_max(text, start, end, take)
+}
+
+priv fn to_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        return b + 32
+    }
+    b
+}
+
+priv fn try_contraction(text: str, pos: u64, end: u64, case_insensitive: bool) -> u64 {
+    if pos + 1 >= end || text.byte(pos) != '\'' {
+        return 0
+    }
+    let raw1 = text.byte(pos + 1)
+    let b1 = if case_insensitive { to_ascii_lower(raw1) } else { raw1 }
+    if b1 == 's' || b1 == 't' || b1 == 'm' || b1 == 'd' {
+        return pos + 2
+    }
+    if pos + 2 < end {
+        let raw2 = text.byte(pos + 2)
+        let b2 = if case_insensitive { to_ascii_lower(raw2) } else { raw2 }
+        if (b1 == 'r' && b2 == 'e') || (b1 == 'v' && b2 == 'e') || (b1 == 'l' && b2 == 'l') {
+            return pos + 3
+        }
+    }
+    0
+}
+
+priv fn advance_ws_lookahead(text: str, start: u64, end: u64) -> u64 {
+    let last_ws_start = start
+    let at = start
+    while at < end {
+        let c = class_at(text, at)
+        if c.start != 2 {
+            if last_ws_start > start {
+                return last_ws_start
+            }
+            return at
+        }
+        last_ws_start = at
+        at = at + c.end
+    }
+    at
+}
+
+priv fn advance_ws_newline(text: str, start: u64, end: u64, multi_newline: bool) -> u64 {
+    let at = start
+    let last_nl_end: u64 = 0
+    while at < end {
+        let b = text.byte(at)
+        if b == '\r' || b == '\n' {
+            at = at + 1
+            last_nl_end = at
+            if !multi_newline {
+                return at
+            }
+            continue
+        }
+        let c = class_at(text, at)
+        if c.start != 2 {
+            if last_nl_end > 0 {
+                return last_nl_end
+            }
+            return advance_ws_lookahead(text, start, end)
+        }
+        at = at + c.end
+    }
+    if last_nl_end > 0 {
+        return last_nl_end
+    }
+    at
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn advance_gpt2(text: str, pos: u64, end: u64) -> u64 {
+    let b: [u8] = text
+    let b0 = b[pos]
+    if b0 == ' ' {
+        if pos + 1 < end {
+            let b1 = b[pos + 1]
+            if is_ascii_letter(b1) {
+                let at = pos + 2
+                while at < end && is_ascii_letter(b[at]) {
+                    at = at + 1
+                }
+                if at == end || b[at] < 128 {
+                    return at
+                }
+                return scan_class(text, at, end, 0)
+            }
+            if b1 < 128 && b1 != ' ' && b1 != '\t' && b1 != '\n' && b1 != '\r' && b1 != 11 && b1 != 12 {
+                let next = class_at(text, pos + 1)
+                return scan_class(text, pos + 1 + next.end, end, next.start)
+            }
+            if b1 >= 128 {
+                let next = class_at(text, pos + 1)
+                if next.start != 2 {
+                    return scan_class(text, pos + 1 + next.end, end, next.start)
+                }
+            }
+        }
+        return advance_ws_lookahead(text, pos, end)
+    }
+    if is_ascii_letter(b0) {
+        let at = pos + 1
+        while at < end && is_ascii_letter(b[at]) {
+            at = at + 1
+        }
+        if at == end || b[at] < 128 {
+            return at
+        }
+        return scan_class(text, at, end, 0)
+    }
+    if b0 == '\'' {
+        let c_end = try_contraction(text, pos, end, false)
+        if c_end > 0 {
+            return c_end
+        }
+        return scan_class(text, pos + 1, end, 3)
+    }
+    let c0 = class_at(text, pos)
+    if c0.start == 2 {
+        return advance_ws_lookahead(text, pos, end)
+    }
+    scan_class(text, pos + c0.end, end, c0.start)
+}
+
+@overflow(wrap)
+priv fn advance_cl100k_family(
+    text: str,
+    pos: u64,
+    end: u64,
+    max_digits: u64,
+    multi_newline: bool,
+    punct_slash: bool,
+    include_marks: bool,
+    right_aligned_digits: bool,
+    allow_contractions: bool,
+    separate_han: bool,
+) -> u64 {
+    let b: [u8] = text
+    let b0 = b[pos]
+    if b0 == ' ' && pos + 1 < end && is_ascii_letter(b[pos + 1]) {
+        let at = pos + 2
+        while at < end && is_ascii_letter(b[at]) {
+            at = at + 1
+        }
+        if at == end || b[at] < 128 {
+            return at
+        }
+        if !separate_han {
+            return scan_class_marks(text, at, end, 0, include_marks)
+        }
+    }
+    if is_ascii_letter(b0) {
+        let at = pos + 1
+        while at < end && is_ascii_letter(b[at]) {
+            at = at + 1
+        }
+        if at == end || b[at] < 128 {
+            return at
+        }
+        if !separate_han {
+            return scan_class_marks(text, at, end, 0, include_marks)
+        }
+    }
+    if allow_contractions && b0 == '\'' {
+        let c_end = try_contraction(text, pos, end, true)
+        if c_end > 0 {
+            return c_end
+        }
+    }
+    let c0 = class_at_marks(text, pos, include_marks)
+    if c0.start == 0 && (!separate_han || is_han_at(text, pos).start == 0) {
+        let at = pos + c0.end
+        while at < end {
+            if separate_han && is_han_at(text, at).start == 1 {
+                break
+            }
+            let c = class_at_marks(text, at, include_marks)
+            if c.start != 0 {
+                break
+            }
+            at = at + c.end
+        }
+        return at
+    }
+    if b0 != '\r' && b0 != '\n' && c0.start != 1 {
+        let after0 = pos + c0.end
+        if after0 < end {
+            let c1 = class_at_marks(text, after0, include_marks)
+            if c1.start == 0 && (!separate_han || is_han_at(text, after0).start == 0) {
+                let at = after0 + c1.end
+                while at < end {
+                    if separate_han && is_han_at(text, at).start == 1 {
+                        break
+                    }
+                    let c = class_at_marks(text, at, include_marks)
+                    if c.start != 0 {
+                        break
+                    }
+                    at = at + c.end
+                }
+                return at
+            }
+        }
+    }
+    if c0.start == 1 {
+        if right_aligned_digits {
+            return scan_digits_right_aligned(text, pos, end)
+        }
+        return scan_digits_max(text, pos, end, max_digits)
+    }
+    if b0 == ' ' && pos + 1 < end {
+        let c1 = class_at_marks(text, pos + 1, include_marks)
+        if c1.start == 3 {
+            let at = scan_class_marks(text, pos + 1 + c1.end, end, 3, include_marks)
+            while at < end {
+                let nb = text.byte(at)
+                if nb == '\r' || nb == '\n' || (punct_slash && nb == '/') {
+                    at = at + 1
+                } else {
+                    break
+                }
+            }
+            return at
+        }
+    }
+    if c0.start == 3 {
+        let at = scan_class_marks(text, pos + c0.end, end, 3, include_marks)
+        while at < end {
+            let nb = text.byte(at)
+            if nb == '\r' || nb == '\n' || (punct_slash && nb == '/') {
+                at = at + 1
+            } else {
+                break
+            }
+        }
+        return at
+    }
+    advance_ws_newline(text, pos, end, multi_newline)
+}
+
+priv fn is_unicode_upper(cp: u32) -> bool {
+    (cp >= 192 && cp <= 214)
+        || (cp >= 216 && cp <= 222)
+        || (cp >= 913 && cp <= 937)
+        || (cp >= 1024 && cp <= 1071)
+}
+
+priv fn is_unicode_lower(cp: u32) -> bool {
+    (cp >= 223 && cp <= 246)
+        || (cp >= 248 && cp <= 255)
+        || (cp >= 945 && cp <= 969)
+        || (cp >= 1072 && cp <= 1119)
+}
+
+priv fn is_o200k_upper_or_other(text: str, at: u64, exclude_han: bool) -> bool {
+    let b = text.byte(at)
+    if b < 128 {
+        return is_ascii_upper(b)
+    }
+    let d = std.text.decode_char(text, at)
+    if exclude_han && is_han(d.c) {
+        return false
+    }
+    if is_unicode_lower(d.c) {
+        return false
+    }
+    is_unicode_mark(d.c) || is_unicode_upper(d.c) || is_unicode_letter(d.c)
+}
+
+priv fn is_o200k_lower_or_other(text: str, at: u64, exclude_han: bool) -> bool {
+    let b = text.byte(at)
+    if b < 128 {
+        return is_ascii_lower(b)
+    }
+    let d = std.text.decode_char(text, at)
+    if exclude_han && is_han(d.c) {
+        return false
+    }
+    if is_unicode_upper(d.c) {
+        return false
+    }
+    is_unicode_mark(d.c) || is_unicode_lower(d.c) || is_unicode_letter(d.c)
+}
+
+@overflow(wrap)
+priv fn advance_o200k_family(
+    text: str,
+    pos: u64,
+    end: u64,
+    allow_contractions: bool,
+    max_digits: u64,
+    right_aligned_digits: bool,
+    punct_slash: bool,
+    separate_han: bool,
+) -> u64 {
+    let b: [u8] = text
+    let b0 = b[pos]
+    // Fast ASCII path for ` ?[A-Z]*[a-z]+` (covers ~85% of English/code pretokens)
+    if b0 == ' ' && pos + 1 < end && is_ascii_letter(b[pos + 1]) {
+        let at = pos + 1
+        while at < end && is_ascii_upper(b[at]) {
+            at = at + 1
+        }
+        while at < end && is_ascii_lower(b[at]) {
+            at = at + 1
+        }
+        if at == end || b[at] < 128 {
+            if allow_contractions && at < end && b[at] == '\'' {
+                let c_end = try_contraction(text, at, end, true)
+                if c_end > 0 {
+                    return c_end
+                }
+            }
+            return at
+        }
+    }
+    if is_ascii_letter(b0) {
+        let at = pos
+        while at < end && is_ascii_upper(b[at]) {
+            at = at + 1
+        }
+        while at < end && is_ascii_lower(b[at]) {
+            at = at + 1
+        }
+        if at == end || b[at] < 128 {
+            if allow_contractions && at < end && b[at] == '\'' {
+                let c_end = try_contraction(text, at, end, true)
+                if c_end > 0 {
+                    return c_end
+                }
+            }
+            return at
+        }
+    }
+    if separate_han {
+        let h0 = is_han_at(text, pos)
+        if h0.start == 1 {
+            let at = pos + h0.end
+            while at < end {
+                let h = is_han_at(text, at)
+                if h.start != 1 {
+                    break
+                }
+                at = at + h.end
+            }
+            return at
+        }
+    }
+    let c0 = class_at_marks(text, pos, true)
+    let letter_start = pos
+    let has_prefix = false
+    if c0.start != 0 && c0.start != 1 && b0 != '\r' && b0 != '\n' {
+        let after0 = pos + c0.end
+        if after0 < end && class_at_marks(text, after0, true).start == 0 {
+            if !separate_han || is_han_at(text, after0).start == 0 {
+                letter_start = after0
+                has_prefix = true
+            }
+        }
+    }
+    if (c0.start == 0 && (!separate_han || is_han_at(text, pos).start == 0)) || has_prefix {
+        let at = letter_start
+        while at < end && class_at_marks(text, at, true).start == 0 && is_o200k_upper_or_other(text, at, separate_han) {
+            at = at + class_at_marks(text, at, true).end
+        }
+        while at < end && class_at_marks(text, at, true).start == 0 && is_o200k_lower_or_other(text, at, separate_han) {
+            at = at + class_at_marks(text, at, true).end
+        }
+        if at > letter_start {
+            if allow_contractions {
+                let c_end = try_contraction(text, at, end, true)
+                if c_end > 0 {
+                    return c_end
+                }
+            }
+            return at
+        }
+    }
+    advance_cl100k_family(
+        text,
+        pos,
+        end,
+        max_digits,
+        true,
+        punct_slash,
+        false,
+        right_aligned_digits,
+        allow_contractions,
+        separate_han,
+    )
+}
+
+priv fn deepseek_in_region(text: str, at: u64, in_cjk: bool) -> bool {
+    if class_at(text, at).start == 1 {
+        return false
+    }
+    (is_deepseek_cjk_at(text, at).start == 1) == in_cjk
+}
+
+@overflow(wrap)
+priv fn advance_deepseek_v3(text: str, pos: u64, end: u64) -> u64 {
+    let b: [u8] = text
+    let b0 = b[pos]
+    // Fast ASCII word path for ` ?[A-Za-z]+` (outside CJK/digit regions)
+    if b0 == ' ' && pos + 1 < end && is_ascii_letter(b[pos + 1]) {
+        let at = pos + 2
+        while at < end && is_ascii_letter(b[at]) {
+            at = at + 1
+        }
+        if at == end || b[at] < 128 {
+            return at
+        }
+    }
+    if is_ascii_letter(b0) {
+        let at = pos + 1
+        while at < end && is_ascii_letter(b[at]) {
+            at = at + 1
+        }
+        if at == end || b[at] < 128 {
+            return at
+        }
+    }
+    // Stage 1: `\p{N}{1,3}` is a hard piece boundary
+    let c0 = class_at(text, pos)
+    if c0.start == 1 {
+        return scan_digits_max(text, pos, end, 3)
+    }
+    let in_cjk = is_deepseek_cjk_at(text, pos).start == 1
+    // Alt 1: `[ascii punct][A-Za-z]+`
+    if is_ascii_punct(b0) && pos + 1 < end && deepseek_in_region(text, pos + 1, in_cjk) && is_ascii_letter(text.byte(pos + 1)) {
+        let at = pos + 2
+        while at < end && deepseek_in_region(text, at, in_cjk) && is_ascii_letter(text.byte(at)) {
+            at = at + 1
+        }
+        return at
+    }
+    // Alt 2: `[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+`
+    let cm0 = class_at_marks(text, pos, true)
+    if cm0.start == 0 {
+        let at = pos + cm0.end
+        while at < end && deepseek_in_region(text, at, in_cjk) {
+            let cm = class_at_marks(text, at, true)
+            if cm.start != 0 {
+                break
+            }
+            at = at + cm.end
+        }
+        return at
+    }
+    if b0 != '\r' && b0 != '\n' && cm0.start == 2 {
+        let after0 = pos + cm0.end
+        if after0 < end && deepseek_in_region(text, after0, in_cjk) && class_at_marks(text, after0, true).start == 0 {
+            let at = after0
+            while at < end && deepseek_in_region(text, at, in_cjk) {
+                let cm = class_at_marks(text, at, true)
+                if cm.start != 0 {
+                    break
+                }
+                at = at + cm.end
+            }
+            return at
+        }
+    }
+    // Alt 3: ` ?[\p{P}\p{S}]+[\r\n]*`
+    if b0 == ' ' && pos + 1 < end && deepseek_in_region(text, pos + 1, in_cjk) && class_at_marks(text, pos + 1, true).start == 3 {
+        let at = pos + 1
+        while at < end && deepseek_in_region(text, at, in_cjk) {
+            let cm = class_at_marks(text, at, true)
+            if cm.start != 3 {
+                break
+            }
+            at = at + cm.end
+        }
+        while !in_cjk && at < end && (text.byte(at) == '\r' || text.byte(at) == '\n') {
+            at = at + 1
+        }
+        return at
+    }
+    if cm0.start == 3 {
+        let at = pos + cm0.end
+        while at < end && deepseek_in_region(text, at, in_cjk) {
+            let cm = class_at_marks(text, at, true)
+            if cm.start != 3 {
+                break
+            }
+            at = at + cm.end
+        }
+        while !in_cjk && at < end && (text.byte(at) == '\r' || text.byte(at) == '\n') {
+            at = at + 1
+        }
+        return at
+    }
+    // Alt 4-6: `\s*[\r\n]+|\s+(?!\S)|\s+` within region (stops at digit/CJK boundary!)
+    let ws_end = pos
+    while ws_end < end && deepseek_in_region(text, ws_end, in_cjk) && class_at(text, ws_end).start == 2 {
+        ws_end = ws_end + class_at(text, ws_end).end
+    }
+    if ws_end < end && deepseek_in_region(text, ws_end, in_cjk) {
+        return advance_ws_newline(text, pos, end, true)
+    }
+    advance_ws_newline(text, pos, ws_end, true)
+}
+
+/// Advances one pretoken from `pos` within `text[..end]` under `scheme`.
+pub fn advance_pretoken(scheme: PretokenizerType, text: str, pos: u64, end: u64) -> u64 {
+    match scheme {
+        .Gpt2 => advance_gpt2(text, pos, end),
+        .Gpt4 => advance_cl100k_family(text, pos, end, 3, true, false, false, false, true, false),
+        .Qwen2 => advance_cl100k_family(text, pos, end, 1, true, false, false, false, true, false),
+        .Qwen35 => advance_cl100k_family(text, pos, end, 1, true, false, true, false, true, false),
+        .Olmo3 => advance_cl100k_family(text, pos, end, 3, true, false, false, false, true, false),
+        .DeepSeekV3 => advance_deepseek_v3(text, pos, end),
+        .O200k => advance_o200k_family(text, pos, end, true, 3, false, true, false),
+        .Nemotron => advance_o200k_family(text, pos, end, false, 1, false, true, false),
+        .NemotronRightAligned => advance_o200k_family(text, pos, end, false, 3, true, true, false),
+        .Kimi => advance_o200k_family(text, pos, end, true, 3, false, false, true),
+        .SentencePiece => end,
+    }
+}
+
+/// Returns all pretoken byte spans covering `text[start..end]`.
+pub fn pretokenize_spans(scheme: PretokenizerType, text: str, start: u64, end: u64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let at = start
+    while at < end {
+        if scheme == .NemotronRightAligned && is_digit_at(text, at) {
+            let run = scan_digit_run(text, at, end)
+            let rem = run.start % 3
+            let first = if rem == 0 { 3 } else { rem }
+            let next = scan_digits_n(text, at, run.end, first)
+            out.push(Span { start: at, end: next })
+            at = next
+            while at < run.end {
+                let g_end = scan_digits_n(text, at, run.end, 3)
+                out.push(Span { start: at, end: g_end })
+                at = g_end
+            }
+            continue
+        }
+        let next = advance_pretoken(scheme, text, at, end)
+        out.push(Span { start: at, end: next })
+        at = next
+    }
+    out
+}

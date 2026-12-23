@@ -1,0 +1,161 @@
+namespace bigatoken
+
+// Hybrid PairRankTable (ported from GigaToken):
+// - Dense 256x256 flat table for (left < 256, right < 256) -> rank (0-cycle hash, 1 load).
+// - Packed-u64 open-addressed Fibonacci-hashed sparse table for all other pairs:
+//     slot = ((left & 0x1FFFFF) << 43) | ((right & 0x1FFFFF) << 22) | ((rank & 0x1FFFFF) << 1) | 1
+//   Supports vocab IDs & merge ranks up to 2,097,151 (covers GPT-2, cl100k, Qwen, o200k, Gemma, Llama).
+// - Optional `rank_to_merged` indirection table when explicit HF merge rank != merged token ID
+//   (empty for tiktoken / ID-as-rank vocabs for zero overhead).
+
+priv const PAIR_ID_MASK: u64 = 2097151
+priv const FIB_HASH_MULT: u64 = 11400714819323198485
+
+@derive(Copy, Eq, Show)
+pub struct MergeRule {
+    pub left: u32,
+    pub right: u32,
+    pub rank: u32,
+    pub merged: u32,
+}
+
+pub struct PairRankTable {
+    dense: Vec<u32>,
+    slots: Vec<u64>,
+    rank_to_merged: Vec<u32>,
+    mask: u64,
+    shift: u64,
+}
+
+priv fn pack_pair_slot(left: u32, right: u32, rank: u32) -> u64 {
+    let l = left.to_u64() & PAIR_ID_MASK
+    let r = right.to_u64() & PAIR_ID_MASK
+    let m = rank.to_u64() & PAIR_ID_MASK
+    (l << 43) | (r << 22) | (m << 1) | 1
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pair_hash(left: u32, right: u32, shift: u64) -> u64 {
+    let key = (left.to_u64() << 32) | right.to_u64()
+    (key.wrapping_mul(FIB_HASH_MULT)) >> shift
+}
+
+pub fn PairRankTable.build(rules: Vec<MergeRule>) -> PairRankTable {
+    let dense: Vec<u32> = Vec.with_capacity(65536)
+    for _ in 0..65536u64 {
+        dense.push(NO_MERGE)
+    }
+
+    let sparse_count: u64 = 0
+    let needs_indirection = false
+    let max_rank: u64 = 0
+    for i in 0..rules.len() {
+        let r = rules[i]
+        if r.left >= 256 || r.right >= 256 {
+            sparse_count = sparse_count + 1
+        }
+        if r.rank != r.merged {
+            needs_indirection = true
+        }
+        if r.rank.to_u64() > max_rank {
+            max_rank = r.rank.to_u64()
+        }
+    }
+
+    let rank_to_merged: Vec<u32> = []
+    if needs_indirection && !rules.is_empty() {
+        rank_to_merged = Vec.with_capacity(max_rank + 1)
+        for _ in 0..(max_rank + 1) {
+            rank_to_merged.push(NO_MERGE)
+        }
+        for i in 0..rules.len() {
+            let r = rules[i]
+            rank_to_merged[r.rank.to_u64()] = r.merged
+        }
+    }
+
+    let log2_cap: u64 = 4
+    let cap: u64 = 16
+    let min_cap = sparse_count * 2 + 16
+    while cap < min_cap {
+        cap = cap * 2
+        log2_cap = log2_cap + 1
+    }
+    let mask = cap - 1
+    let shift = 64 - log2_cap
+
+    let slots: Vec<u64> = Vec.with_capacity(cap)
+    for _ in 0..cap {
+        slots.push(0)
+    }
+
+    for i in 0..rules.len() {
+        let r = rules[i]
+        if r.left < 256 && r.right < 256 {
+            let idx = r.left.to_u64() * 256 + r.right.to_u64()
+            if dense[idx] == NO_MERGE || r.rank < dense[idx] {
+                dense[idx] = r.rank
+            }
+        } else {
+            let key_bits = ((r.left.to_u64() & PAIR_ID_MASK) << 43)
+                | ((r.right.to_u64() & PAIR_ID_MASK) << 22)
+            let slot = pair_hash(r.left, r.right, shift) & mask
+            while true {
+                let cur = slots[slot]
+                if cur == 0 {
+                    slots[slot] = pack_pair_slot(r.left, r.right, r.rank)
+                    break
+                }
+                if (cur & 18446744073705357312) == key_bits {
+                    let prev_r = ((cur >> 1) & PAIR_ID_MASK).to_u32()
+                    if r.rank < prev_r {
+                        slots[slot] = pack_pair_slot(r.left, r.right, r.rank)
+                    }
+                    break
+                }
+                slot = (slot + 1) & mask
+            }
+        }
+    }
+
+    PairRankTable {
+        dense: move dense,
+        slots: move slots,
+        rank_to_merged: move rank_to_merged,
+        mask,
+        shift,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn PairRankTable.rank(table: PairRankTable, left: u32, right: u32) -> u32 {
+    if left < 256 && right < 256 {
+        return table.dense[left.to_u64() * 256 + right.to_u64()]
+    }
+    let key_bits = ((left.to_u64() & PAIR_ID_MASK) << 43)
+        | ((right.to_u64() & PAIR_ID_MASK) << 22)
+    let slot = pair_hash(left, right, table.shift) & table.mask
+    while true {
+        let cur = table.slots[slot]
+        if cur == 0 {
+            return NO_MERGE
+        }
+        // Top 42 bits hold (left << 43) | (right << 22): mask = 0xFFFFFFFFFFC00000
+        if (cur & 18446744073705357312) == key_bits {
+            return ((cur >> 1) & PAIR_ID_MASK).to_u32()
+        }
+        slot = (slot + 1) & table.mask
+    }
+    NO_MERGE
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn PairRankTable.merged_id(table: PairRankTable, rank: u32) -> u32 {
+    if table.rank_to_merged.is_empty() {
+        return rank
+    }
+    table.rank_to_merged[rank.to_u64()]
+}

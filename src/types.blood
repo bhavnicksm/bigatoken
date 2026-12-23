@@ -1,0 +1,132 @@
+namespace bigatoken
+
+pub const NO_MERGE: u32 = 4294967295
+
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PretokenizerType {
+    Gpt2,
+    Gpt4,
+    Qwen2,
+    Qwen35,
+    Olmo3,
+    DeepSeekV3,
+    O200k,
+    Nemotron,
+    NemotronRightAligned,
+    Kimi,
+    SentencePiece,
+}
+
+pub fn PretokenizerType.from_name(name: str) -> Option<PretokenizerType> {
+    if name == "gpt2" || name == "r50k" || name == "p50k" || name == "modernbert" {
+        return .Some(.Gpt2)
+    }
+    if name == "gpt4" || name == "cl100k" || name == "llama3" || name == "phi4" {
+        return .Some(.Gpt4)
+    }
+    if name == "qwen2" || name == "qwen3" {
+        return .Some(.Qwen2)
+    }
+    if name == "qwen35" || name == "qwen3.5" || name == "qwen3.6" {
+        return .Some(.Qwen35)
+    }
+    if name == "olmo3" || name == "olmo2" || name == "dolma2" {
+        return .Some(.Olmo3)
+    }
+    if name == "deepseek_v3" || name == "deepseek" || name == "deepseek_r1" {
+        return .Some(.DeepSeekV3)
+    }
+    if name == "o200k" || name == "gpt4o" || name == "gpt_oss" || name == "llama4" || name == "glm4" || name == "glm5" {
+        return .Some(.O200k)
+    }
+    if name == "nemotron" || name == "nemotron3" {
+        return .Some(.Nemotron)
+    }
+    if name == "nemotron_right_aligned" {
+        return .Some(.NemotronRightAligned)
+    }
+    if name == "kimi" || name == "kimi_k2" {
+        return .Some(.Kimi)
+    }
+    if name == "sentencepiece" || name == "spm" || name == "llama2" || name == "mistral" || name == "gemma" {
+        return .Some(.SentencePiece)
+    }
+    .None
+}
+
+pub fn PretokenizerType.from_split_regex(pattern: str) -> Option<PretokenizerType> {
+    if pattern == "'(?:[sdmt]|ll|ve|re)| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+"
+        || pattern == "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+"
+    {
+        return .Some(.Gpt2)
+    }
+    if pattern == "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]|\\s+(?!\\S)|\\s+"
+        || pattern == "'(?i:[sdmt]|ll|ve|re)|[^\\r\\n\\p{L}\\p{N}]?+\\p{L}++|\\p{N}{1,3}+| ?[^\\s\\p{L}\\p{N}]++[\\r\\n]*+|\\s++$|\\s*[\\r\\n]|\\s+(?!\\S)|\\s+"
+    {
+        return .Some(.Gpt4)
+    }
+    if pattern == "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" {
+        return .Some(.Qwen2)
+    }
+    if pattern == "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" {
+        return .Some(.Qwen35)
+    }
+    if pattern == "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" {
+        return .Some(.Olmo3)
+    }
+    if pattern == "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" {
+        return .Some(.O200k)
+    }
+    if pattern == "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" {
+        return .Some(.Nemotron)
+    }
+    if pattern == "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" {
+        return .Some(.NemotronRightAligned)
+    }
+    if pattern == "[\\p{Han}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}&&[^\\p{Han}]]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}&&[^\\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}&&[^\\p{Han}]]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}&&[^\\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" {
+        return .Some(.Kimi)
+    }
+    .None
+}
+
+pub fn PretokenizerType.from_split_regexes(patterns: Vec<str>) -> Option<PretokenizerType> {
+    if patterns.len() == 1 {
+        return PretokenizerType.from_split_regex(patterns[0])
+    }
+    if patterns.len() == 3
+        && patterns[0] == "\\p{N}{1,3}"
+        && patterns[1].len() >= 10
+        && patterns[2].len() >= 40
+    {
+        return .Some(.DeepSeekV3)
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum PrependScheme {
+    Always,
+    First,
+    Never,
+}
+
+pub struct AddedTokenDef {
+    pub content: str,
+    pub id: u32,
+    pub special: bool,
+    pub lstrip: bool,
+    pub rstrip: bool,
+    pub single_word: bool,
+}
+
+pub enum Error {
+    Vocab { message: str },
+    Decode { message: str },
+    Config { message: str },
+}
