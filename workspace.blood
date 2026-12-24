@@ -1,3 +1,4 @@
 Workspace {
     members: [".", "cli"]
+    toolchain: "0.0.22"
 }
