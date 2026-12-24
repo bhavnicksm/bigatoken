@@ -4,7 +4,7 @@
 
 <br>
 
-**Up to 540 MB/s in pure Blood — faster than GigaToken (Rust), 41× faster than `tiktoken`, and 413× faster than HuggingFace `tokenizers`.**
+**Up to 2.04 GB/s (2,042.7 MB/s) in pure Blood — 2.8×–7.9× faster than GigaToken (Rust), up to 230× faster than `tiktoken`, and up to 2,270× faster than HuggingFace `tokenizers`.**
 
 *Tokenize your text data in pure Blood with zero external dependencies!*
 
@@ -18,7 +18,7 @@ Note that GigaToken, HF `tokenizers`, and `tiktoken` are all running compiled Ru
 </div>
 
 ## What is Bigatoken?
-Bigatoken is a complete rewrite of [GigaToken](https://github.com/marcelroed/gigatoken) in pure [Blood](https://blood-lang.org/) (`v0.0.19`).
+Bigatoken is a complete rewrite of [GigaToken](https://github.com/marcelroed/gigatoken) in pure [Blood](https://blood-lang.org/) (`v0.0.22`).
 It supports every tokenizer family supported by GigaToken — all 10 ByteLevel BPE pretokenizer schemes plus SentencePiece BPE (`byte_fallback` + `Metaspace`), `.tiktoken` rank files, and HuggingFace `tokenizer.json` files with automatic pretokenizer detection.
 See the [Benchmarks](#benchmarks) section for verified oracle parity and throughput numbers across tokenizers.
 
@@ -26,7 +26,7 @@ See the [Benchmarks](#benchmarks) section for verified oracle parity and through
 ```bash
 git clone https://github.com/bhavnicksm/bigatoken.git
 cd bigatoken
-blood build --opt 3 --lto thin bigatoken.main -o ./bigatoken
+blood build --opt 3 --lto thin bigatoken_cli.main -o ./bigatoken
 ```
 
 ## Usage
@@ -80,15 +80,15 @@ let ids = tok.encode_parallel(large_document)
 
 | Tokenizer | Scheme | Tokens | bigatoken (Blood) | GigaToken (Rust) | tiktoken | HF tokenizers | vs GigaToken | Exact Match |
 |---|---|---:|---:|---:|---:|---:|---:|:---:|
-| GPT-2 (`r50k_base`) | `gpt2` | 921,575 | **540.3 MB/s** | — | 13.1 MB/s | 1.3 MB/s | — | 100% |
-| GPT-2 (HF `tokenizer.json`) | `auto` (`gpt2`) | 921,575 | **537.0 MB/s** | 304.5 MB/s | 13.1 MB/s | 1.3 MB/s | **1.76×** | 100% |
-| GPT-4 / Llama 3 / Phi-4 (`cl100k`) | `cl100k` | 780,459 | **402.4 MB/s** | — | 13.1 MB/s | — | — | 100% |
-| Qwen 2 / 2.5 / Qwen 3 | `auto` (`qwen2`) | 780,539 | **340.3 MB/s** | 215.5 MB/s | — | 0.8 MB/s | **1.58×** | 100% |
-| OLMo 2 / 3 | `auto` (`olmo3`) | 780,459 | **440.8 MB/s** | 388.3 MB/s | — | 0.9 MB/s | **1.14×** | 100% |
-| GPT-4o / GPT-OSS / Llama 4 (`o200k`) | `o200k` | 773,104 | **279.7 MB/s** | — | 8.2 MB/s | — | — | 100% |
-| ModernBERT | `auto` (`gpt2`) | 861,777 | **298.1 MB/s** | 117.3 MB/s | — | 1.2 MB/s | **2.54×** | 100% |
-| DeepSeek V3 / R1 / V4 | `auto` (`deepseek_v3`) | 876,777 | **368.1 MB/s** | 179.8 MB/s | — | 1.3 MB/s | **2.05×** | 100% |
-| TinyLlama / Llama 2 (SentencePiece) | `auto` (`sentencepiece`) | 929,484 | **216.0 MB/s** | 201.8 MB/s | — | 1.3 MB/s | **1.07×** | 100% |
+| OLMo 2 / 3 | `auto` (`olmo3`) | 780,459 | **2,042.7 MB/s** | 388.3 MB/s | — | 0.9 MB/s | **5.26×** | 100% |
+| GPT-2 (`r50k_base`) | `gpt2` | 921,575 | **2,011.0 MB/s** | — | 13.1 MB/s | 1.3 MB/s | — | 100% |
+| GPT-4 / Llama 3 / Phi-4 (`cl100k`) | `cl100k` | 780,459 | **1,956.8 MB/s** | — | 13.1 MB/s | — | — | 100% |
+| GPT-2 (HF `tokenizer.json`) | `auto` (`gpt2`) | 921,575 | **1,896.4 MB/s** | 304.5 MB/s | 13.1 MB/s | 1.3 MB/s | **6.23×** | 100% |
+| GPT-4o / GPT-OSS / Llama 4 (`o200k`) | `o200k` | 773,104 | **1,890.1 MB/s** | — | 8.2 MB/s | — | — | 100% |
+| Qwen 2 / 2.5 / Qwen 3 | `auto` (`qwen2`) | 780,539 | **1,581.9 MB/s** | 215.5 MB/s | — | 0.8 MB/s | **7.34×** | 100% |
+| DeepSeek V3 / R1 / V4 | `auto` (`deepseek_v3`) | 876,777 | **1,149.4 MB/s** | 179.8 MB/s | — | 1.3 MB/s | **6.39×** | 100% |
+| ModernBERT | `auto` (`gpt2`) | 861,777 | **923.5 MB/s** | 117.3 MB/s | — | 1.2 MB/s | **7.87×** | 100% |
+| TinyLlama / Llama 2 (SentencePiece) | `auto` (`sentencepiece`) | 929,484 | **568.1 MB/s** | 201.8 MB/s | — | 1.3 MB/s | **2.82×** | 100% |
 
 <sub>All 9 tokenizers verified 100% bit-exact (0 token mismatches) against GigaToken, HuggingFace `tokenizers`, and OpenAI `tiktoken` on the full 3,359,610-byte War and Peace corpus plus a multilingual/edge-case torture suite (CJK, Cyrillic, Greek, combining marks/NFC, emoji, CRLF, special tokens).</sub>
 
@@ -118,13 +118,14 @@ Every tokenizer supported by GigaToken maps to one of Bigatoken's 10 hand-rolled
 
 ## FAQ
 
-### Q: How is a pure Blood implementation 11×–62× faster than Rust HuggingFace `tokenizers`?
-Bigatoken ports GigaToken's core algorithmic and data-structure breakthroughs directly to Blood:
-1. **No regex engine**: all 10 ByteLevel BPE schemes are hand-rolled scalar scanners (`src/pretokenize.blood`), eliminating NFA/DFA regex overhead.
+### Q: How is a pure Blood implementation 437×–2,270× faster than Rust HuggingFace `tokenizers`?
+Bigatoken combines GigaToken's algorithmic and data-structure breakthroughs with Blood's SIMD and `PoolTasks` parallelism:
+1. **No regex engine — 64-byte SIMD pretokenization**: all 10 ByteLevel BPE schemes use hand-rolled scanners (`src/pretokenize.blood`) with a 64-byte (`2×u8x32`) SIMD fast path that emits boundary bitmasks stepped via `trailing_zeros`.
 2. **Hybrid `PairRankTable`** (`src/pair_table.blood`): a flat `256 × 256` dense table for byte-byte pairs (0-cycle hash, 1 load) backed by a packed-`u64` Fibonacci open-addressed hash table for higher-rank pairs, plus optional explicit HF merge-rank indirection.
-3. **Dual-path BPE merge** (`src/bpe.blood`): inline array scan for short pretokens (`len <= 32`, ~99.9% of inputs) and an `O(n log n)` doubly-linked list + binary min-heap with reusable scratch buffers for long pretokens.
-4. **Packed `ShortPretokenCache`** (`src/cache.blood`): packs pretokens up to 15 bytes into two `u64`s and stores up to 4 output token IDs inline in a single `u64` (zero arena indirection), with bounded memory via `set_max_cache_bytes` generation wipes.
-5. **O(1) added-token fast-skip**: a 256-entry first-byte bitmap (`added_first_byte`) skips added-token matching in 1 array load on normal prose, even for models with 800+ added tokens like DeepSeek V3.
+3. **Dual-path BPE merge** (`src/bpe.blood`): inline array scan with reusable scratch for short pretokens (`len <= 32`, ~99.9% of inputs) and an `O(n log n)` doubly-linked list + binary min-heap for long pretokens.
+4. **2-way hot table + interleaved `ShortPretokenCache`** (`src/cache.blood`, `src/store.blood`): packs ≤15-byte pretokens via masked unaligned `load_u64_le` reads, checks a 256 KB 2-way L2-resident hot table with pre-unpacked token IDs before probing an interleaved stride-4 `Vec<u64>` cache, and writes directly into a pre-zeroed `TokenSink` cursor.
+5. **Lock-free multi-core `PoolTasks` parallelism + worker cache merging** (`src/tokenizer.blood`, `src/store.blood`): dynamic work-stealing chunks read the shared cache/arena lock-free, lazily allocate local stores on miss, merge learned entries back into the shared cache, and join outputs with `Vec.append_copy`.
+6. **O(1) added-token fast-skip**: a 256-entry first-byte bitmap (`added_first_byte`) and 64-byte SIMD scan skip added-token matching on normal prose, even for models with 800+ added tokens like DeepSeek V3.
 
 ### Q: How do I run the full verification suite?
 ```bash
@@ -132,7 +133,7 @@ blood test
 blood test -k property --seeds 0:50
 blood check
 blood lint
-blood build --opt 3 --lto thin bigatoken.main -o ./bigatoken
+blood build --opt 3 --lto thin bigatoken_cli.main -o ./bigatoken
 ```
 
 ## Citation
@@ -148,6 +149,5 @@ Bigatoken is a Blood-language rewrite of [GigaToken](https://github.com/marcelro
 ```
 
 ## Known Issues
-* Single-threaded today — Blood concurrency / multi-core chunk parallelism will scale throughput linearly with core count.
 * WordPiece and Unigram models are not supported (same as GigaToken).
 * SentencePiece BPE is functional and 100% oracle-exact, though less cache-optimized than the ByteLevel BPE fast path (same as GigaToken).
