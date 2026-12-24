@@ -78,7 +78,7 @@ test "bpe small and heap merge paths produce identical results" {
         b.push(99)
     }
     let scratch = MergeScratch.new()
-    bpe_merge_small(t, mut a)
+    bpe_merge_small(t, mut a, mut scratch)
     bpe_merge_heap(t, mut b, mut scratch)
     assert same_u32(a, b)
     assert a.len() == 4
@@ -395,6 +395,85 @@ test "encode_parallel matches encode bit-for-bit" {
     }
 }
 
+test "short key word loads match the byte-by-byte tail" {
+    let text = "abcdefghijklmnopqrstuvwxyz012345"
+    let b: [u8] = text
+    for start in 0..8u64 {
+        for len in 1..=15u64 {
+            // The same bytes at the very end of a buffer can't be read 16 at a time
+            let tail = text[start..(start + len)].clone()
+            assert pack_short_key_bytes(b, start, start + len) == pack_short_key_bytes(tail, 0, len)
+        }
+    }
+}
+
+test "parallel calls hand what they learn to later calls" {
+    provide { std.tasks.PoolTasks } {
+        let buf = std.bytes.Bytes.new()
+        for i in 0..12000u64 {
+            buf.push_str("word$i has qzxqzxqzx$i and averyveryverylongpretoken$i\n")
+        }
+        let text = buf.to_str() ?? ""
+        let plain = BigaTokenizer.builtin_gpt2()
+        let want = plain.encode(text)
+        let tok = BigaTokenizer.builtin_gpt2()
+        assert same_u32(tok.encode_parallel(text), want)
+        let learned = tok.cache_entries()
+        assert learned > 5000
+        assert same_u32(tok.encode_parallel(text), want)
+        assert tok.cache_entries() == learned
+        assert same_u32(tok.encode(text), want)
+        assert tok.count(text) == want.len()
+
+        // A budget far below the working set wipes while absorbing and must not change tokens
+        let small = BigaTokenizer.builtin_gpt2()
+        small.set_max_cache_bytes(4096)
+        assert same_u32(small.encode_parallel(text), want)
+        assert same_u32(small.encode_parallel(text), want)
+        assert small.cache_generations() > 0
+        assert small.cache_entries() <= 128
+    }
+}
+
+test "chunk boundaries keep the space an rstrip token absorbs" {
+    provide { std.tasks.PoolTasks } {
+        let tok = BigaTokenizer.builtin_gpt2()
+        tok.add_added_token(AddedTokenDef {
+            content: "cat",
+            id: 600,
+            special: false,
+            lstrip: true,
+            rstrip: true,
+            single_word: true,
+        })
+        // Every other candidate split point directly follows "cat"
+        let buf = std.bytes.Bytes.new()
+        for _ in 0..80000u64 {
+            buf.push_str(" cat sat")
+        }
+        let text = buf.to_str() ?? ""
+        assert same_u32(tok.encode_parallel(text), tok.encode(text))
+    }
+}
+
+test "property: the fast pretoken path agrees with the full scanner" (seed: u64, mut random: std.Tape) {
+    let text = gen_text(mut random)
+    let b: [u8] = text
+    let schemes: Vec<PretokenizerType> = [
+        .Gpt2, .Gpt4, .Qwen2, .Qwen35, .Olmo3, .DeepSeekV3, .O200k, .Nemotron, .NemotronRightAligned, .Kimi,
+    ]
+    for scheme in schemes {
+        let at: u64 = 0
+        while at < text.len() {
+            let next = advance_pretoken_fast(scheme, text, b, at, text.len())
+            assert next == advance_pretoken(scheme, text, at, text.len())
+            assert next > at
+            at = next
+        }
+        assert at == text.len()
+    }
+}
+
 test "property: encode/decode roundtrip and count consistency across schemes" (seed: u64, mut random: std.Tape) {
     let text = gen_text(mut random)
     let tok = BigaTokenizer.builtin_gpt2()
@@ -409,4 +488,91 @@ test "property: encode/decode roundtrip and count consistency across schemes" (s
     let ids = tok.encode(text)
     assert tok.count(text) == ids.len()
     assert tok.decode(ids)? == text
+}
+
+priv fn gen_block_text(mut random: std.Tape) -> str {
+    let atoms: Vec<str> = [
+        "a", "B", " ", " ", "  ", "\n", "\r\n", "\t", "'", "'s", "'S", "'re", "'ll", "'ve", "'t", "the", " and", " of",
+        "1", "12345", "!", ", ", ".", "/", "\"", "-", "“", "”", "’", "—", "…", "é", "É", "ß", "×", "÷", "ā", "🦛", "日本",
+        "HelloWorld", "don't", "\u{00A0}", "\u{2009}", "\u{2028}", "e\u{0301}", "\u{0}", "averyveryverylongword",
+    ]
+    let buf = std.bytes.Bytes.new()
+    // Few distinct atoms per text, so runs and repeats of the same shape are common
+    let kinds = 1 + random.pick(12)
+    let picks: Vec<u64> = []
+    for _ in 0..kinds {
+        picks.push(random.pick(atoms.len()))
+    }
+    for _ in 0..(40 + random.pick(200)) {
+        buf.push_str(atoms[picks[random.pick(kinds)]])
+    }
+    buf.to_str() ?? ""
+}
+
+test "property: every pretoken a block finds is the one the full scanner finds" (seed: u64, mut random: std.Tape) {
+    let text = gen_block_text(mut random)
+    let b: [u8] = text
+    let schemes: Vec<PretokenizerType> = [.Gpt2, .Gpt4, .Qwen2, .Qwen35, .Olmo3, .O200k, .Nemotron, .Kimi]
+    for scheme in schemes {
+        let at: u64 = 0
+        while at < text.len() {
+            if text.len() - at >= BLOCK_SPAN {
+                let starts = block_starts(scheme, text, b[at..(at + BLOCK_SPAN)], at, text.len())
+                let from = at
+                while starts != 0 {
+                    let to = at + starts.trailing_zeros()
+                    assert advance_pretoken(scheme, text, from, text.len()) == to
+                    from = to
+                    starts = starts & (starts - 1)
+                }
+            }
+            at = advance_pretoken(scheme, text, at, text.len())
+        }
+        assert at == text.len()
+    }
+}
+
+test "blocks split ordinary prose without the full scanner" {
+    let text = "“Well, Prince, so Génoa and Lucca are now just family estates.”\r\n\r\n“But I warn you—if you don't tell me 1805 things, I'll go,” said Anna.\r\n"
+    let b: [u8] = text
+    let schemes: Vec<PretokenizerType> = [.Gpt2, .Gpt4, .Qwen2, .O200k]
+    for scheme in schemes {
+        let at: u64 = 0
+        assert text.len() >= BLOCK_SPAN
+        while text.len() - at >= BLOCK_SPAN {
+            let starts = block_starts(scheme, text, b[at..(at + BLOCK_SPAN)], at, text.len())
+            let last = 63 - starts.leading_zeros()
+            assert last > 40
+            at = at + last
+        }
+        assert at > 40
+    }
+}
+
+test "the hot table changes no tokens and survives a clear" {
+    provide { std.tasks.PoolTasks } {
+        let buf = std.bytes.Bytes.new()
+        for i in 0..9000u64 {
+            buf.push_str("“The cat's” sat, on mat$i\r\nand THE dog didn't; ")
+        }
+        let text = buf.to_str() ?? ""
+        let schemes: Vec<PretokenizerType> = [.Gpt2, .Gpt4, .Qwen2, .Olmo3, .O200k, .Nemotron, .Kimi]
+        for scheme in schemes {
+            let cold = BigaTokenizer.builtin_gpt2()
+            cold.scheme = scheme
+            let want: Vec<u32> = []
+            for sp in pretokenize_spans(scheme, text, 0, text.len()) {
+                want.append_copy(cold.encode(text[sp.start..sp.end].clone()))
+            }
+            let tok = BigaTokenizer.builtin_gpt2()
+            tok.scheme = scheme
+            assert same_u32(tok.encode(text), want)
+            assert tok.store.hot_basis >= WARM_BYTES
+            assert same_u32(tok.encode(text), want)
+            assert same_u32(tok.encode_parallel(text), want)
+            tok.clear_cache()
+            assert tok.store.hot_basis == 0
+            assert same_u32(tok.encode_parallel(text), want)
+        }
+    }
 }

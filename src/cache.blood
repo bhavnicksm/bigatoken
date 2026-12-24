@@ -25,20 +25,54 @@ pub struct CacheHit {
     pub ext: u64,
 }
 
+/// Packs `b[start..end]` (1..=15 bytes) into a `ShortKey`. Two unaligned word loads plus a
+/// mask when 16 bytes are readable, else a byte loop (only the last 15 bytes of an input).
 @inline(always)
 @overflow(wrap)
 pub fn pack_short_key_bytes(b: [u8], start: u64, end: u64) -> ShortKey {
+    if b.len() - start >= 16 {
+        return pack_short_key_words(b, start, end - start)
+    }
+    pack_short_key_tail(b, start, end)
+}
+
+// Masks keeping the first `n` of 16 key bytes, split across the two words.
+priv const KEEP_LO: [u64; 16] = [
+    0x0, 0xFF, 0xFFFF, 0xFFFFFF,
+    0xFFFFFFFF, 0xFFFFFFFFFF, 0xFFFFFFFFFFFF, 0xFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF,
+]
+priv const KEEP_HI: [u64; 16] = [
+    0x0, 0x0, 0x0, 0x0,
+    0x0, 0x0, 0x0, 0x0,
+    0x0, 0xFF, 0xFFFF, 0xFFFFFF,
+    0xFFFFFFFF, 0xFFFFFFFFFF, 0xFFFFFFFFFFFF, 0xFFFFFFFFFFFFFF,
+]
+
+/// Requires `n <= 15` and 16 readable bytes at `start`.
+@inline(always)
+@overflow(wrap)
+pub fn pack_short_key_words(b: [u8], start: u64, n: u64) -> ShortKey {
+    let w = b[start..(start + 16)]
+    let lo = std.bytes.load_u64_le(w, 0) & KEEP_LO[n]
+    let hi = std.bytes.load_u64_le(w, 8) & KEEP_HI[n]
+    ShortKey { lo, hi: hi | (n << 56) }
+}
+
+@cold
+@overflow(wrap)
+priv fn pack_short_key_tail(b: [u8], start: u64, end: u64) -> ShortKey {
     let n = end - start
     let lo: u64 = 0
     let hi: u64 = n << 56
-    let i: u64 = 0
-    while i < n && i < 8 {
-        lo = lo | (b[start + i].to_u64() << (i * 8))
-        i = i + 1
-    }
-    while i < n {
-        hi = hi | (b[start + i].to_u64() << ((i - 8) * 8))
-        i = i + 1
+    for i in 0..n {
+        let c = b[start + i].to_u64()
+        if i < 8 {
+            lo = lo | (c << (i * 8))
+        } else {
+            hi = hi | (c << ((i - 8) * 8))
+        }
     }
     ShortKey { lo, hi }
 }
@@ -83,28 +117,13 @@ pub fn hit_token_count(hit: CacheHit) -> u64 {
     hit.ext >> 32
 }
 
+/// Writes all 4 inline lanes of `hit` to `dst[0..4]`; the caller advances by its count (1..=4).
 @inline(always)
-@overflow(wrap)
-pub fn append_hit_tokens(hit: CacheHit, arena: Vec<u32>, mut out: Vec<u32>) {
-    let inline_n = (hit.val >> 60) & 7
-    if inline_n > 0 {
-        out.push((hit.val & INLINE_ID_MASK).to_u32())
-        if inline_n >= 2 {
-            out.push(((hit.val >> 30) & INLINE_ID_MASK).to_u32())
-        }
-        if inline_n >= 3 {
-            out.push((hit.ext & INLINE_ID_MASK).to_u32())
-        }
-        if inline_n >= 4 {
-            out.push(((hit.ext >> 30) & INLINE_ID_MASK).to_u32())
-        }
-        return
-    }
-    let offset = hit.ext & 4294967295
-    let len = hit.ext >> 32
-    for i in 0..len {
-        out.push(arena[offset + i])
-    }
+pub fn write_inline_hit(mut dst: [u32], hit: CacheHit) {
+    dst[0] = (hit.val & INLINE_ID_MASK).to_u32()
+    dst[1] = ((hit.val >> 30) & INLINE_ID_MASK).to_u32()
+    dst[2] = (hit.ext & INLINE_ID_MASK).to_u32()
+    dst[3] = ((hit.ext >> 30) & INLINE_ID_MASK).to_u32()
 }
 
 @inline(always)
@@ -114,11 +133,12 @@ priv fn hash_short_key(k: ShortKey, shift: u64) -> u64 {
     mixed >> shift
 }
 
+// Slot `s` is `slots[s * 4 .. s * 4 + 4]` = [lo, hi, val, ext]: 32 bytes, half a cache line.
+priv const SLOT_WORDS: u64 = 4
+priv const FIRST_LOG2: u64 = 10
+
 pub struct ShortPretokenCache {
-    keys_lo: Vec<u64>,
-    keys_hi: Vec<u64>,
-    vals: Vec<u64>,
-    exts: Vec<u64>,
+    slots: Vec<u64>,
     pub count: u64,
     mask: u64,
     shift: u64,
@@ -128,21 +148,8 @@ pub struct ShortPretokenCache {
 
 pub fn ShortPretokenCache.new(initial_log2: u64) -> ShortPretokenCache {
     let cap: u64 = 1 << initial_log2
-    let keys_lo: Vec<u64> = Vec.with_capacity(cap)
-    let keys_hi: Vec<u64> = Vec.with_capacity(cap)
-    let vals: Vec<u64> = Vec.with_capacity(cap)
-    let exts: Vec<u64> = Vec.with_capacity(cap)
-    for _ in 0..cap {
-        keys_lo.push(0)
-        keys_hi.push(0)
-        vals.push(0)
-        exts.push(0)
-    }
     ShortPretokenCache {
-        keys_lo: move keys_lo,
-        keys_hi: move keys_hi,
-        vals: move vals,
-        exts: move exts,
+        slots: Vec.filled(cap * SLOT_WORDS, 0),
         count: 0,
         mask: cap - 1,
         shift: 64 - initial_log2,
@@ -151,100 +158,206 @@ pub fn ShortPretokenCache.new(initial_log2: u64) -> ShortPretokenCache {
     }
 }
 
-pub fn ShortPretokenCache.clear(mut c: ShortPretokenCache) {
-    let cap = c.keys_hi.len()
-    for i in 0..cap {
-        c.keys_hi[i] = 0
+/// A cache that allocates nothing until its first insert.
+pub fn ShortPretokenCache.empty() -> ShortPretokenCache {
+    ShortPretokenCache {
+        slots: [],
+        count: 0,
+        mask: 0,
+        shift: 0,
+        max_slots: 0,
+        generations: 0,
     }
+}
+
+pub fn ShortPretokenCache.clear(mut c: ShortPretokenCache) {
+    let words = c.slots.len()
+    c.slots = Vec.filled(words, 0)
     c.count = 0
     c.generations = c.generations + 1
 }
 
+pub fn ShortPretokenCache.lookup(c: ShortPretokenCache, key: ShortKey) -> Option<CacheHit> {
+    if c.count == 0 {
+        return .None
+    }
+    let hit = probe_slots(c.slots, c.mask, c.shift, key)
+    if hit == MISS {
+        return .None
+    }
+    .Some(hit)
+}
+
+@derive(Copy)
+pub struct ShortEntry {
+    pub key: ShortKey,
+    pub hit: CacheHit,
+}
+
+pub fn ShortPretokenCache.capacity(c: ShortPretokenCache) -> u64 {
+    c.slots.len() / SLOT_WORDS
+}
+
+/// The entry in slot `i` of `0..capacity()`, if occupied.
+pub fn ShortPretokenCache.entry(c: ShortPretokenCache, i: u64) -> Option<ShortEntry> {
+    let e = c.slots.view_of()[(i * SLOT_WORDS)..(i * SLOT_WORDS + SLOT_WORDS)]
+    if e[1] == 0 {
+        return .None
+    }
+    .Some(ShortEntry { key: ShortKey { lo: e[0], hi: e[1] }, hit: CacheHit { val: e[2], ext: e[3] } })
+}
+
+/// Never a useful stored value: inline hits carry a count, and an arena hit is all-zero only
+/// when it holds no tokens (re-encoding that one is harmless).
+pub const MISS: CacheHit = CacheHit { val: 0, ext: 0 }
+
+/// Lookup over borrowed slot words, so a hot loop can keep the table in registers.
+/// Requires a non-empty table with at least one free slot. Returns `MISS` when absent.
 @inline(always)
 @overflow(wrap)
-pub fn ShortPretokenCache.lookup(c: ShortPretokenCache, key: ShortKey) -> Option<CacheHit> {
-    let slot = hash_short_key(key, c.shift) & c.mask
+pub fn probe_slots(slots: [u64], mask: u64, shift: u64, key: ShortKey) -> CacheHit {
+    let slot = hash_short_key(key, shift) & mask
     while true {
-        let kh = c.keys_hi[slot]
-        if kh == 0 {
-            return .None
+        let base = slot * SLOT_WORDS
+        let e = slots[base..(base + SLOT_WORDS)]
+        if e[1] == key.hi && e[0] == key.lo {
+            return CacheHit { val: e[2], ext: e[3] }
         }
-        if kh == key.hi && c.keys_lo[slot] == key.lo {
-            return .Some(CacheHit {
-                val: c.vals[slot],
-                ext: c.exts[slot],
-            })
+        if e[1] == 0 {
+            return MISS
         }
-        slot = (slot + 1) & c.mask
+        slot = (slot + 1) & mask
     }
-    .None
+    MISS
 }
 
 priv fn cache_grow(mut c: ShortPretokenCache) {
-    let old_cap = c.keys_hi.len()
-    let new_cap = old_cap * 2
+    let old_words = c.slots.len()
+    let new_log2 = if old_words == 0 { FIRST_LOG2 } else { 65 - c.shift }
+    let new_cap: u64 = 1 << new_log2
     let new_mask = new_cap - 1
-    let new_shift = c.shift - 1
-    let n_lo: Vec<u64> = Vec.with_capacity(new_cap)
-    let n_hi: Vec<u64> = Vec.with_capacity(new_cap)
-    let n_vals: Vec<u64> = Vec.with_capacity(new_cap)
-    let n_exts: Vec<u64> = Vec.with_capacity(new_cap)
-    for _ in 0..new_cap {
-        n_lo.push(0)
-        n_hi.push(0)
-        n_vals.push(0)
-        n_exts.push(0)
-    }
-    for i in 0..old_cap {
-        let kh = c.keys_hi[i]
-        if kh != 0 {
-            let kl = c.keys_lo[i]
-            let s = hash_short_key(ShortKey { lo: kl, hi: kh }, new_shift) & new_mask
-            while n_hi[s] != 0 {
+    let new_shift = 64 - new_log2
+    let grown: Vec<u64> = Vec.filled(new_cap * SLOT_WORDS, 0)
+    let at: u64 = 0
+    while at < old_words {
+        let lo = c.slots[at]
+        let hi = c.slots[at + 1]
+        if hi != 0 {
+            let s = hash_short_key(ShortKey { lo, hi }, new_shift) & new_mask
+            while grown[s * SLOT_WORDS + 1] != 0 {
                 s = (s + 1) & new_mask
             }
-            n_lo[s] = kl
-            n_hi[s] = kh
-            n_vals[s] = c.vals[i]
-            n_exts[s] = c.exts[i]
+            let base = s * SLOT_WORDS
+            grown[base] = lo
+            grown[base + 1] = hi
+            grown[base + 2] = c.slots[at + 2]
+            grown[base + 3] = c.slots[at + 3]
         }
+        at = at + SLOT_WORDS
     }
-    c.keys_lo = move n_lo
-    c.keys_hi = move n_hi
-    c.vals = move n_vals
-    c.exts = move n_exts
+    c.slots = move grown
     c.mask = new_mask
     c.shift = new_shift
 }
 
 /// Inserts into the cache. Returns `true` if a budget-triggered generation wipe
-/// occurred (caller should also clear `token_arena` and `long_cache`).
+/// occurred (caller must also clear the arena and long cache the old entries point into).
 pub fn ShortPretokenCache.insert(mut c: ShortPretokenCache, key: ShortKey, hit: CacheHit) -> bool {
     let wiped = false
-    let cap = c.keys_hi.len()
+    let cap = c.slots.len() / SLOT_WORDS
     if c.max_slots > 0 && (c.count + 1) * 4 >= c.max_slots * 3 {
         c.clear()
         wiped = true
-    } else if (c.count + 1) * 4 >= cap * 3 {
+    }
+    if (c.count + 1) * 4 >= cap * 3 {
         cache_grow(mut c)
     }
     let slot = hash_short_key(key, c.shift) & c.mask
     while true {
-        let kh = c.keys_hi[slot]
-        if kh == 0 {
-            c.keys_lo[slot] = key.lo
-            c.keys_hi[slot] = key.hi
-            c.vals[slot] = hit.val
-            c.exts[slot] = hit.ext
-            c.count = c.count + 1
-            return wiped
-        }
-        if kh == key.hi && c.keys_lo[slot] == key.lo {
-            c.vals[slot] = hit.val
-            c.exts[slot] = hit.ext
+        let base = slot * SLOT_WORDS
+        let kh = c.slots[base + 1]
+        if kh == 0 || (kh == key.hi && c.slots[base] == key.lo) {
+            if kh == 0 {
+                c.count = c.count + 1
+            }
+            c.slots[base] = key.lo
+            c.slots[base + 1] = key.hi
+            c.slots[base + 2] = hit.val
+            c.slots[base + 3] = hit.ext
             return wiped
         }
         slot = (slot + 1) & c.mask
     }
     wiped
+}
+
+// ---------------------------------------------------------------------------
+// Hot table: a read-only, 2-way front for the short cache
+// ---------------------------------------------------------------------------
+// Slot `s` is `hot[s * 4 .. s * 4 + 4]` = [lo, hi, t0 | t1 << 32, t2 | count << 32]; a set is
+// two slots in one cache line, the more frequent pretoken first. Tokens are already unpacked,
+// so a hit is two stores. It holds the most frequent pretokens of up to 3 tokens; an entry
+// never goes stale because a pretoken's tokens never change.
+
+priv const HOT_LOG2: u64 = 13
+priv const HOT_SHIFT: u64 = 52 // 65 - HOT_LOG2: the top bits pick one of HOT_SLOTS / 2 sets
+pub const HOT_SLOTS: u64 = 8192
+pub const HOT_WORDS: u64 = 32768 // HOT_SLOTS * SLOT_WORDS
+
+/// First word of the set `key` belongs to; always at most `HOT_WORDS - 2 * SLOT_WORDS`.
+@inline(always)
+pub fn hot_base(key: ShortKey) -> u64 {
+    hash_short_key(key, HOT_SHIFT) * (SLOT_WORDS * 2)
+}
+
+/// Builds the hot table from every cached entry; `weights[i]` is how often slot `i` of the
+/// cache was seen in a sample, and the heaviest entries of a set stay.
+pub fn ShortPretokenCache.build_hot(c: ShortPretokenCache, weights: Vec<u32>) -> Vec<u64> {
+    let hot: Vec<u64> = Vec.filled(HOT_WORDS, 0)
+    let taken: Vec<u32> = Vec.filled(HOT_SLOTS, 0) // weight + 1 of each slot's entry, 0 = empty
+    for i in 0..c.capacity() {
+        let .Some(e) = c.entry(i) else {
+            continue
+        }
+        let n = e.hit.val >> 60
+        if n == 0 || n > 3 {
+            continue
+        }
+        let weight = weights[i] + 1
+        let base = hot_base(e.key)
+        let slot = base / SLOT_WORDS
+        if weight <= taken[slot + 1] {
+            continue
+        }
+        let at = base + SLOT_WORDS
+        taken[slot + 1] = weight
+        if weight > taken[slot] {
+            for k in 0..SLOT_WORDS {
+                hot[at + k] = hot[base + k]
+            }
+            taken[slot + 1] = taken[slot]
+            taken[slot] = weight
+            at = base
+        }
+        hot[at] = e.key.lo
+        hot[at + 1] = e.key.hi
+        hot[at + 2] = (e.hit.val & INLINE_ID_MASK) | (((e.hit.val >> 30) & INLINE_ID_MASK) << 32)
+        hot[at + 3] = (e.hit.ext & INLINE_ID_MASK) | (n << 32)
+    }
+    hot
+}
+
+/// The slot index holding `key`, if cached.
+pub fn ShortPretokenCache.slot_of(c: ShortPretokenCache, key: ShortKey) -> Option<u64> {
+    if c.count == 0 {
+        return .None
+    }
+    let slot = hash_short_key(key, c.shift) & c.mask
+    while c.slots[slot * SLOT_WORDS + 1] != 0 {
+        if c.slots[slot * SLOT_WORDS + 1] == key.hi && c.slots[slot * SLOT_WORDS] == key.lo {
+            return .Some(slot)
+        }
+        slot = (slot + 1) & c.mask
+    }
+    .None
 }

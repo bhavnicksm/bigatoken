@@ -12,6 +12,7 @@ pub struct MergeScratch {
     next: Vec<u32>,
     prev: Vec<u32>,
     heap: Vec<u64>,
+    ranks: Vec<u32>,
 }
 
 pub fn MergeScratch.new() -> MergeScratch {
@@ -19,6 +20,7 @@ pub fn MergeScratch.new() -> MergeScratch {
         next: [],
         prev: [],
         heap: [],
+        ranks: [],
     }
 }
 
@@ -70,22 +72,22 @@ priv fn heap_pop(mut h: Vec<u64>) -> Option<u64> {
     .Some(top)
 }
 
-pub fn bpe_merge_small(table: PairRankTable, mut symbols: Vec<u32>) {
+pub fn bpe_merge_small(table: PairRankTable, mut symbols: Vec<u32>, mut scratch: MergeScratch) {
     let n = symbols.len()
     if n < 2 {
         return
     }
-    let ranks: Vec<u32> = Vec.with_capacity(n - 1)
+    scratch.ranks.clear()
     for i in 0..(n - 1) {
-        ranks.push(table.rank(symbols[i], symbols[i + 1]))
+        scratch.ranks.push(table.rank(symbols[i], symbols[i + 1]))
     }
     let cur_len = n
     while cur_len >= 2 {
         let best_rank = NO_MERGE
         let best_pos: u64 = 0
         for i in 0..(cur_len - 1) {
-            if ranks[i] < best_rank {
-                best_rank = ranks[i]
+            if scratch.ranks[i] < best_rank {
+                best_rank = scratch.ranks[i]
                 best_pos = i
             }
         }
@@ -97,16 +99,16 @@ pub fn bpe_merge_small(table: PairRankTable, mut symbols: Vec<u32>) {
         while k + 1 < cur_len {
             symbols[k] = symbols[k + 1]
             if k + 2 < cur_len {
-                ranks[k] = ranks[k + 1]
+                scratch.ranks[k] = scratch.ranks[k + 1]
             }
             k = k + 1
         }
         cur_len = cur_len - 1
         if best_pos > 0 {
-            ranks[best_pos - 1] = table.rank(symbols[best_pos - 1], symbols[best_pos])
+            scratch.ranks[best_pos - 1] = table.rank(symbols[best_pos - 1], symbols[best_pos])
         }
         if best_pos + 1 < cur_len {
-            ranks[best_pos] = table.rank(symbols[best_pos], symbols[best_pos + 1])
+            scratch.ranks[best_pos] = table.rank(symbols[best_pos], symbols[best_pos + 1])
         }
     }
     while symbols.len() > cur_len {
@@ -196,7 +198,7 @@ pub fn bpe_merge_heap(table: PairRankTable, mut symbols: Vec<u32>, mut scratch: 
 
 pub fn bpe_merge(table: PairRankTable, mut symbols: Vec<u32>, mut scratch: MergeScratch) {
     if symbols.len() <= SMALL_MERGE_MAX {
-        bpe_merge_small(table, mut symbols)
+        bpe_merge_small(table, mut symbols, mut scratch)
     } else {
         bpe_merge_heap(table, mut symbols, mut scratch)
     }

@@ -1,0 +1,235 @@
+namespace bigatoken
+
+// Where encoded pretokens live:
+// - PretokenStore: short cache + long cache + the token arena both point into, plus BPE scratch.
+//   The tokenizer owns one; each parallel chunk learns into its own and hands it back to be
+//   absorbed, so later calls start warm.
+// - TokenSink: a pre-sized token output with a write cursor, so a hit costs one bounds check.
+
+pub struct PretokenStore {
+    short: ShortPretokenCache,
+    hot: Vec<u64>, // empty in chunk-local stores, else HOT_WORDS long
+    hot_basis: u64, // bytes of the text `hot` was last built from
+    long: Map<str, Span>,
+    arena: Vec<u32>,
+    max_long: u64, // 0 = unbounded
+    symbols: Vec<u32>,
+    scratch: MergeScratch,
+}
+
+pub fn PretokenStore.new() -> PretokenStore {
+    PretokenStore {
+        short: ShortPretokenCache.new(10),
+        hot: Vec.filled(HOT_WORDS, 0),
+        hot_basis: 0,
+        long: Map.new(),
+        arena: [],
+        max_long: 0,
+        symbols: [],
+        scratch: MergeScratch.new(),
+    }
+}
+
+/// A chunk-local store that allocates nothing until its first miss. Bounded stores split
+/// their budget across `parts`.
+pub fn PretokenStore.for_chunk(shared: PretokenStore, parts: u64) -> PretokenStore {
+    let short = ShortPretokenCache.empty()
+    if shared.short.max_slots > 0 {
+        short.max_slots = std.num.max(shared.short.max_slots / parts, 512)
+    }
+    PretokenStore {
+        short: move short,
+        hot: [],
+        hot_basis: 0,
+        long: Map.new(),
+        arena: [],
+        max_long: if shared.max_long > 0 { std.num.max(shared.max_long / parts, 8) } else { 0 },
+        symbols: [],
+        scratch: MergeScratch.new(),
+    }
+}
+
+pub fn PretokenStore.clear(mut s: PretokenStore) {
+    s.short.clear()
+    if s.hot_basis > 0 {
+        s.hot = Vec.filled(HOT_WORDS, 0)
+        s.hot_basis = 0
+    }
+    s.drop_arena()
+}
+
+priv fn PretokenStore.drop_arena(mut s: PretokenStore) {
+    s.arena.clear()
+    s.long = Map.new()
+}
+
+/// Packs `s.symbols` as a hit, spilling to the arena past 4 tokens.
+pub fn PretokenStore.pack_symbols(mut s: PretokenStore) -> CacheHit {
+    let len = s.symbols.len()
+    if len >= 1 && len <= 4 {
+        return pack_inline_hit(s.symbols)
+    }
+    s.spill_symbols()
+}
+
+priv fn PretokenStore.spill_symbols(mut s: PretokenStore) -> CacheHit {
+    let offset = s.arena.len()
+    s.arena.append_copy(s.symbols)
+    pack_arena_hit(offset.to_u32(), s.symbols.len().to_u32())
+}
+
+/// Caches `hit`, whose tokens are still in `s.symbols`. Returns the hit to use from now on:
+/// a budget wipe drops the arena, so a spilled hit is spilled again.
+pub fn PretokenStore.remember_short(mut s: PretokenStore, key: ShortKey, hit: CacheHit) -> CacheHit {
+    if !s.short.insert(key, hit) {
+        return hit
+    }
+    s.drop_arena()
+    let fresh = s.pack_symbols()
+    let _ = s.short.insert(key, fresh)
+    fresh
+}
+
+/// Caches the tokens in `s.symbols` for a pretoken too long for a `ShortKey`.
+pub fn PretokenStore.remember_long(mut s: PretokenStore, move text: str) -> CacheHit {
+    if s.max_long > 0 && (s.long.len() >= s.max_long || s.arena.len() >= s.max_long * 4) {
+        s.clear()
+    }
+    let hit = s.spill_symbols()
+    s.long.insert(move text, Span { start: hit.ext & 4294967295, end: hit.ext >> 32 })
+    hit
+}
+
+pub fn PretokenStore.find_long(s: PretokenStore, text: view str) -> Option<CacheHit> {
+    if s.long.is_empty() {
+        return .None
+    }
+    if s.long.lookup(text) is .Some(span) {
+        return .Some(pack_arena_hit(span.start.to_u32(), span.end.to_u32()))
+    }
+    .None
+}
+
+priv fn PretokenStore.load_symbols(mut s: PretokenStore, from: PretokenStore, hit: CacheHit) {
+    s.symbols.clear()
+    let offset = hit.ext & 4294967295
+    for i in 0..(hit.ext >> 32) {
+        s.symbols.push(from.arena[offset + i])
+    }
+}
+
+/// Merges what a chunk learned into `s`, honoring the budget of `s`.
+pub fn PretokenStore.absorb(mut s: PretokenStore, from: PretokenStore) {
+    for i in 0..from.short.capacity() {
+        if from.short.entry(i) is .Some(e) {
+            if s.short.lookup(e.key) is .Some(_) {
+                continue
+            }
+            if (e.hit.val >> 60) > 0 {
+                if s.short.insert(e.key, e.hit) {
+                    s.drop_arena()
+                }
+            } else {
+                s.load_symbols(from, e.hit)
+                let hit = s.spill_symbols()
+                let _ = s.remember_short(e.key, hit)
+            }
+        }
+    }
+    for key in from.long.keys_view() {
+        if s.find_long(key) is .None && from.find_long(key) is .Some(hit) {
+            s.load_symbols(from, hit)
+            let _ = s.remember_long(key.clone())
+        }
+    }
+}
+
+priv const HOT_MIN_TEXT: u64 = 65536
+priv const HOT_WINDOWS: u64 = 16
+priv const HOT_WINDOW_BYTES: u64 = 16384
+
+/// Rebuilds the hot table when `text[start..end]` is much larger than what it was built from.
+/// Call it once the text is encoded: frequencies come from windows spread across the text.
+pub fn PretokenStore.refresh_hot(
+    mut s: PretokenStore,
+    scheme: PretokenizerType,
+    text: str,
+    start: u64,
+    end: u64,
+) {
+    let n = end - start
+    let tight = s.short.max_slots > 0 && s.short.max_slots < HOT_SLOTS * 4
+    if n < HOT_MIN_TEXT || n / 4 < s.hot_basis || scheme == .SentencePiece || tight {
+        return
+    }
+    let b: [u8] = text
+    let weights: Vec<u32> = Vec.filled(s.short.capacity(), 0)
+    let done = start
+    for w in 0..HOT_WINDOWS {
+        let from = std.num.max(done, start + n / HOT_WINDOWS * w)
+        let at = if from == start { start } else { find_safe_split_point(b, from, end) }
+        let stop = find_safe_split_point(b, std.num.min(at + HOT_WINDOW_BYTES, end), end)
+        while at < stop {
+            let next = advance_pretoken_fast(scheme, text, b, at, stop)
+            if next - at <= 15 && s.short.slot_of(pack_short_key_bytes(b, at, next)) is .Some(slot) {
+                weights[slot] = weights[slot] + 1
+            }
+            at = next
+        }
+        done = at
+    }
+    s.hot = s.short.build_hot(weights)
+    s.hot_basis = n
+}
+
+// The sink zeroes its spare lanes this many at a time, just ahead of the cursor, so output is
+// written while still in L1 instead of streaming the whole buffer through memory twice.
+priv const SPARE_STEP: u64 = 2048
+priv const ZERO_LANES: [u32; 2048] = [0; 2048]
+
+pub struct TokenSink {
+    buf: Vec<u32>, // buf[len..] is spare
+    len: u64,
+}
+
+pub fn TokenSink.for_bytes(n: u64) -> TokenSink {
+    TokenSink { buf: Vec.with_capacity(n / 3 + SPARE_STEP), len: 0 }
+}
+
+pub fn TokenSink.reserve(mut s: TokenSink, spare: u64) {
+    while s.buf.len() < s.len + spare {
+        let filled = s.buf.len()
+        s.buf.items.reserve(SPARE_STEP)
+        s.buf.items.copy_from_slice(filled, ZERO_LANES, 0, SPARE_STEP)
+    }
+}
+
+pub fn TokenSink.push(mut s: TokenSink, id: u32) {
+    s.reserve(1)
+    s.buf[s.len] = id
+    s.len = s.len + 1
+}
+
+pub fn TokenSink.append(mut s: TokenSink, ids: [u32]) {
+    let n = ids.len()
+    s.reserve(n)
+    let _ = std.slice.copy_from(mut s.buf.slice_mut(s.len, s.len + n), ids)
+    s.len = s.len + n
+}
+
+pub fn TokenSink.append_hit(mut s: TokenSink, hit: CacheHit, arena: Vec<u32>) {
+    let n = hit.val >> 60
+    if n == 0 {
+        let offset = hit.ext & 4294967295
+        s.append(arena.view_of()[offset..(offset + (hit.ext >> 32))])
+        return
+    }
+    s.reserve(4)
+    write_inline_hit(mut s.buf.slice_mut(s.len, s.len + 4), hit)
+    s.len = s.len + n
+}
+
+pub fn TokenSink.into_vec(move s: TokenSink) -> Vec<u32> {
+    s.buf.truncate(s.len)
+    move s.buf
+}

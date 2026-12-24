@@ -26,12 +26,7 @@ pub struct BigaTokenizer {
     prepend_scheme: PrependScheme,
     unk_id: u32,
     char_to_id: Map<str, u32>,
-    token_arena: Vec<u32>,
-    short_cache: ShortPretokenCache,
-    long_cache: Map<str, Span>,
-    max_long_entries: u64,
-    scratch: MergeScratch,
-    symbol_scratch: Vec<u32>,
+    store: PretokenStore,
     added_tokens: Vec<AddedTokenDef>,
     added_mask0: u64,
     added_mask1: u64,
@@ -61,40 +56,18 @@ priv fn find_next_added_candidate(
     m3: u64,
 ) -> u64 {
     let at = start
-    if unique_count == 1 {
-        while at + 8 <= end {
-            if b[at] == fb0 || b[at + 1] == fb0 || b[at + 2] == fb0 || b[at + 3] == fb0
-                || b[at + 4] == fb0 || b[at + 5] == fb0 || b[at + 6] == fb0 || b[at + 7] == fb0
-            {
+    if unique_count == 1 || unique_count == 2 {
+        let c0 = std.simd.u8x32.splat(fb0)
+        let c1 = std.simd.u8x32.splat(if unique_count == 1 { fb0 } else { fb1 })
+        while at + 64 <= end {
+            let v0 = std.simd.u8x32.load_slice(b, at)
+            let v1 = std.simd.u8x32.load_slice(b, at + 32)
+            if std.simd.boolx32.any((v0 == c0) | (v0 == c1) | (v1 == c0) | (v1 == c1)) {
                 break
             }
-            at = at + 8
+            at = at + 64
         }
-        while at < end && b[at] != fb0 {
-            at = at + 1
-        }
-        return at
-    }
-    if unique_count == 2 {
-        while at + 8 <= end {
-            let c0 = b[at]
-            let c1 = b[at + 1]
-            let c2 = b[at + 2]
-            let c3 = b[at + 3]
-            let c4 = b[at + 4]
-            let c5 = b[at + 5]
-            let c6 = b[at + 6]
-            let c7 = b[at + 7]
-            if c0 == fb0 || c0 == fb1 || c1 == fb0 || c1 == fb1
-                || c2 == fb0 || c2 == fb1 || c3 == fb0 || c3 == fb1
-                || c4 == fb0 || c4 == fb1 || c5 == fb0 || c5 == fb1
-                || c6 == fb0 || c6 == fb1 || c7 == fb0 || c7 == fb1
-            {
-                break
-            }
-            at = at + 8
-        }
-        while at < end && b[at] != fb0 && b[at] != fb1 {
+        while at < end && b[at] != fb0 && (unique_count == 1 || b[at] != fb1) {
             at = at + 1
         }
         return at
@@ -329,89 +302,67 @@ priv fn strip_ws_left(text: str, start: u64, end: u64) -> u64 {
     at
 }
 
-priv fn encode_pretoken_uncached(
-    mut tok: BigaTokenizer,
-    text: str,
-    start: u64,
-    end: u64,
-) -> CacheHit {
-    if tok.ignore_merges {
-        let raw_slice = text[start..end]
-        if tok.whole_word_vocab.lookup(raw_slice) is .Some(wid) {
-            tok.symbol_scratch.clear()
-            tok.symbol_scratch.push(wid)
-            return pack_inline_hit(tok.symbol_scratch)
-        }
-    }
-    tok.symbol_scratch.clear()
-    for i in start..end {
-        let b = text.byte(i).to_u64()
-        tok.symbol_scratch.push(tok.byte_to_id[b])
-    }
-    bpe_merge(tok.table, mut tok.symbol_scratch, mut tok.scratch)
-    let len = tok.symbol_scratch.len()
-    if len <= 4 {
-        return pack_inline_hit(tok.symbol_scratch)
-    }
-    let offset = tok.token_arena.len()
-    for i in 0..len {
-        tok.token_arena.push(tok.symbol_scratch[i])
-    }
-    pack_arena_hit(offset.to_u32(), len.to_u32())
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn encode_pretoken_hit(
-    mut tok: BigaTokenizer,
+/// Leaves the tokens of `b[start..end]` in `store.symbols`, bypassing every cache.
+priv fn encode_symbols(
+    tok: BigaTokenizer,
     text: str,
     b: [u8],
     start: u64,
     end: u64,
-) -> CacheHit {
-    let byte_len = end - start
-    if byte_len <= 15 {
+    mut store: PretokenStore,
+) {
+    store.symbols.clear()
+    if tok.ignore_merges && tok.whole_word_vocab.lookup(text[start..end]) is .Some(wid) {
+        store.symbols.push(wid)
+        return
+    }
+    for i in start..end {
+        store.symbols.push(tok.byte_to_id[b[i].to_u64()])
+    }
+    bpe_merge(tok.table, mut store.symbols, mut store.scratch)
+}
+
+/// Encodes one pretoken that `run_hits` couldn't serve. With `in_chunk`, `tok.store` is shared
+/// and read-only, so anything new is learned into `store`.
+@cold
+priv fn encode_pretoken_slow(
+    tok: BigaTokenizer,
+    text: str,
+    b: [u8],
+    start: u64,
+    end: u64,
+    in_chunk: bool,
+    mut store: PretokenStore,
+    mut sink: TokenSink,
+) {
+    if end - start <= 15 {
         let key = pack_short_key_bytes(b, start, end)
-        if tok.short_cache.lookup(key) is .Some(hit) {
-            return hit
+        if in_chunk && tok.store.short.lookup(key) is .Some(shared) {
+            sink.append_hit(shared, tok.store.arena)
+            return
         }
-        let hit = encode_pretoken_uncached(mut tok, text, start, end)
-        let wiped = tok.short_cache.insert(key, hit)
-        if wiped {
-            tok.token_arena.clear()
-            tok.long_cache = Map.new()
-            if ((hit.val >> 60) & 7) == 0 {
-                let fresh = encode_pretoken_uncached(mut tok, text, start, end)
-                let _ = tok.short_cache.insert(key, fresh)
-                return fresh
-            }
+        if store.short.lookup(key) is .Some(known) {
+            sink.append_hit(known, store.arena)
+            return
         }
-        return hit
+        encode_symbols(tok, text, b, start, end, mut store)
+        let packed = store.pack_symbols()
+        let hit = store.remember_short(key, packed)
+        sink.append_hit(hit, store.arena)
+        return
     }
-    let slice = text[start..end].clone()
-    if tok.long_cache.lookup(slice) is .Some(span) {
-        return pack_arena_hit(span.start.to_u32(), span.end.to_u32())
+    let slice = text[start..end]
+    if in_chunk && tok.store.find_long(slice) is .Some(shared) {
+        sink.append_hit(shared, tok.store.arena)
+        return
     }
-    if tok.max_long_entries > 0
-        && (tok.long_cache.len() >= tok.max_long_entries
-            || tok.token_arena.len() >= tok.max_long_entries * 4)
-    {
-        tok.clear_cache()
+    if store.find_long(slice) is .Some(known) {
+        sink.append_hit(known, store.arena)
+        return
     }
-    let hit = encode_pretoken_uncached(mut tok, text, start, end)
-    let inline_n = (hit.val >> 60) & 7
-    if inline_n > 0 {
-        let offset = tok.token_arena.len()
-        for i in 0..tok.symbol_scratch.len() {
-            tok.token_arena.push(tok.symbol_scratch[i])
-        }
-        tok.long_cache.insert(move slice, Span { start: offset, end: inline_n })
-    } else {
-        let offset = hit.ext & 4294967295
-        let len = hit.ext >> 32
-        tok.long_cache.insert(move slice, Span { start: offset, end: len })
-    }
-    hit
+    encode_symbols(tok, text, b, start, end, mut store)
+    let hit = store.remember_long(slice.clone())
+    sink.append_hit(hit, store.arena)
 }
 
 @overflow(wrap)
@@ -464,20 +415,16 @@ priv fn match_added_at(
 // SentencePiece BPE encoding (Metaspace ▁ + <0xHH> byte fallback + fast cache)
 // ---------------------------------------------------------------------------
 
-priv fn encode_sp_piece_uncached(
-    table: PairRankTable,
-    byte_to_id: Vec<u32>,
-    char_to_id: Map<str, u32>,
-    unk_id: u32,
+/// Leaves the tokens of one SentencePiece piece in `store.symbols`.
+priv fn encode_sp_symbols(
+    tok: BigaTokenizer,
     text: str,
     b: [u8],
     start: u64,
     end: u64,
     prepend_meta: bool,
-    mut symbol_scratch: Vec<u32>,
-    mut scratch: MergeScratch,
-    mut token_arena: Vec<u32>,
-) -> CacheHit {
+    mut store: PretokenStore,
+) {
     let norm: Vec<u8> = Vec.with_capacity((end - start) * 2 + 4)
     if prepend_meta {
         norm.push(226)
@@ -495,16 +442,16 @@ priv fn encode_sp_piece_uncached(
         }
     }
     let norm_str = std.text.from_utf8(norm) catch { std.Malformed { .. } => text[start..end].clone() }
-    symbol_scratch.clear()
+    store.symbols.clear()
     let at: u64 = 0
     while at < norm_str.len() {
         let d = std.text.decode_char(norm_str, at)
         let ch = norm_str[at..(at + d.len)]
-        if char_to_id.lookup(ch) is .Some(cid) {
-            symbol_scratch.push(cid)
+        if tok.char_to_id.lookup(ch) is .Some(cid) {
+            store.symbols.push(cid)
         } else {
             let all_fb = for j in at..(at + d.len) {
-                if byte_to_id[norm_str.byte(j).to_u64()] == NO_MERGE {
+                if tok.byte_to_id[norm_str.byte(j).to_u64()] == NO_MERGE {
                     break false
                 }
             } else {
@@ -512,70 +459,42 @@ priv fn encode_sp_piece_uncached(
             }
             if all_fb {
                 for j in at..(at + d.len) {
-                    symbol_scratch.push(byte_to_id[norm_str.byte(j).to_u64()])
+                    store.symbols.push(tok.byte_to_id[norm_str.byte(j).to_u64()])
                 }
-            } else if unk_id != NO_MERGE {
-                symbol_scratch.push(unk_id)
+            } else if tok.unk_id != NO_MERGE {
+                store.symbols.push(tok.unk_id)
             }
         }
         at = at + d.len
     }
-    bpe_merge(table, mut symbol_scratch, mut scratch)
-    let len = symbol_scratch.len()
-    if len >= 1 && len <= 4 {
-        return pack_inline_hit(symbol_scratch)
-    }
-    let offset = token_arena.len()
-    for i in 0..len {
-        token_arena.push(symbol_scratch[i])
-    }
-    pack_arena_hit(offset.to_u32(), len.to_u32())
+    bpe_merge(tok.table, mut store.symbols, mut store.scratch)
 }
 
-priv fn encode_sentencepiece_segment_with_cache(
-    table: PairRankTable,
-    byte_to_id: Vec<u32>,
-    char_to_id: Map<str, u32>,
-    prepend_scheme: PrependScheme,
-    unk_id: u32,
-    sp_split_metaspace: bool,
-    shared_cache: ShortPretokenCache,
-    use_shared: bool,
+priv fn encode_sentencepiece_segment(
+    tok: BigaTokenizer,
     text: str,
     b: [u8],
     start: u64,
     end: u64,
     is_first: bool,
-    mut short_cache: ShortPretokenCache,
-    mut token_arena: Vec<u32>,
-    mut symbol_scratch: Vec<u32>,
-    mut scratch: MergeScratch,
-    mut out: Vec<u32>,
+    in_chunk: bool,
+    mut store: PretokenStore,
+    mut sink: TokenSink,
 ) {
     if start >= end {
         return
     }
-    let need_prepend = match prepend_scheme {
-        .Always => is_first,
-        .First => is_first,
-        .Never => false,
-    }
-    let first_prepend = need_prepend
-
-    if !sp_split_metaspace {
-        encode_sp_piece_direct(
-            table, byte_to_id, char_to_id, unk_id,
-            text, b, start, end, first_prepend, mut symbol_scratch, mut scratch, mut out,
-        )
+    let first_prepend = is_first && tok.prepend_scheme != .Never
+    if !tok.sp_split_metaspace {
+        encode_sp_symbols(tok, text, b, start, end, first_prepend, mut store)
+        sink.append(store.symbols)
         return
     }
 
     // Lossless Metaspace word splitting: when no vocab token contains `<non-▁>▁`,
     // splitting before every ASCII `' '` preceded by a non-`' '` byte never crosses
     // any valid BPE merge, while keeping multi-space runs ("  ", "   ") intact.
-    let piece_start = start
     let at = start
-    let is_first_piece = true
     while at < end {
         // Scan until we hit `' '` preceded by a non-`' '` byte
         let next = at + 1
@@ -585,167 +504,311 @@ priv fn encode_sentencepiece_segment_with_cache(
             }
             next = next + 1
         }
-        let prep = is_first_piece && first_prepend
-        let plen = next - piece_start
-        if !prep && plen <= 15 {
-            let key = pack_short_key_bytes(b, piece_start, next)
-            let shared_ok = false
-            if use_shared {
-                if shared_cache.lookup(key) is .Some(shit) {
-                    if ((shit.val >> 60) & 7) > 0 {
-                        append_hit_tokens(shit, token_arena, mut out)
-                        shared_ok = true
-                    }
-                }
-            }
-            if !shared_ok {
-                if short_cache.lookup(key) is .Some(hit) {
-                    append_hit_tokens(hit, token_arena, mut out)
-                } else {
-                    let hit = encode_sp_piece_uncached(
-                        table, byte_to_id, char_to_id, unk_id,
-                        text, b, piece_start, next, false, mut symbol_scratch, mut scratch, mut token_arena,
-                    )
-                    let wiped = short_cache.insert(key, hit)
-                    if wiped {
-                        token_arena.clear()
-                        if ((hit.val >> 60) & 7) == 0 {
-                            let fresh = encode_sp_piece_uncached(
-                                table, byte_to_id, char_to_id, unk_id,
-                                text, b, piece_start, next, false, mut symbol_scratch, mut scratch, mut token_arena,
-                            )
-                            let _ = short_cache.insert(key, fresh)
-                            append_hit_tokens(fresh, token_arena, mut out)
-                        } else {
-                            append_hit_tokens(hit, token_arena, mut out)
-                        }
-                    } else {
-                        append_hit_tokens(hit, token_arena, mut out)
-                    }
-                }
-            }
+        let prep = at == start && first_prepend
+        if prep || next - at > 15 {
+            encode_sp_symbols(tok, text, b, at, next, prep, mut store)
+            sink.append(store.symbols)
         } else {
-            encode_sp_piece_direct(
-                table, byte_to_id, char_to_id, unk_id,
-                text, b, piece_start, next, prep, mut symbol_scratch, mut scratch, mut out,
-            )
+            let key = pack_short_key_bytes(b, at, next)
+            if in_chunk && tok.store.short.lookup(key) is .Some(shared) {
+                sink.append_hit(shared, tok.store.arena)
+            } else if store.short.lookup(key) is .Some(known) {
+                sink.append_hit(known, store.arena)
+            } else {
+                encode_sp_symbols(tok, text, b, at, next, false, mut store)
+                let packed = store.pack_symbols()
+                let hit = store.remember_short(key, packed)
+                sink.append_hit(hit, store.arena)
+            }
         }
-        is_first_piece = false
-        piece_start = next
         at = next
     }
 }
 
-priv fn encode_sp_piece_direct(
-    table: PairRankTable,
-    byte_to_id: Vec<u32>,
-    char_to_id: Map<str, u32>,
-    unk_id: u32,
+// ---------------------------------------------------------------------------
+// ByteLevel hot path
+// ---------------------------------------------------------------------------
+
+// Room a block needs in the sink: at most one token per byte, plus the spare lanes of a store.
+priv const BLOCK_ROOM: u64 = 72
+
+@derive(Copy)
+priv struct BlockEnd {
+    bytes: u64, // encoded from the start of the block
+    tokens: u64,
+    missed: u64, // end of the pretoken that no table could serve, or 0
+}
+
+/// Encodes the pretokens `starts` delimits in `w`, up to the first one no table can serve.
+@inline(always)
+@overflow(wrap)
+priv fn encode_block(
+    w: [u8],
+    starts: u64,
+    hot: [u64],
+    slots: [u64],
+    mask: u64,
+    shift: u64,
+    mut room: [u32],
+) -> BlockEnd {
+    let left = starts
+    let from: u64 = 0
+    let put: u64 = 0
+    while left != 0 {
+        let to = left.trailing_zeros()
+        let n = to - from
+        if n > 15 {
+            return BlockEnd { bytes: from, tokens: put, missed: to }
+        }
+        let key = pack_short_key_words(w, from, n)
+        let slot = hot_base(key)
+        if ((hot[slot] ^ key.lo) | (hot[slot + 1] ^ key.hi)) != 0 {
+            slot = slot + SLOT_WORDS
+        }
+        // A token covers at least one byte, so `put <= from < BLOCK` and the mask only drops checks
+        let lane = put & (BLOCK - 1)
+        if ((hot[slot] ^ key.lo) | (hot[slot + 1] ^ key.hi)) == 0 {
+            let t01 = hot[slot + 2]
+            let t2n = hot[slot + 3]
+            room[lane] = (t01 & 4294967295).to_u32()
+            room[lane + 1] = (t01 >> 32).to_u32()
+            room[lane + 2] = (t2n & 4294967295).to_u32()
+            put = put + (t2n >> 32)
+        } else {
+            let hit = probe_slots(slots, mask, shift, key)
+            if (hit.val >> 60) == 0 {
+                // Absent, or spilled: more tokens than fit inline
+                return BlockEnd { bytes: from, tokens: put, missed: to }
+            }
+            write_inline_hit(mut room[lane..(lane + 4)], hit)
+            put = put + (hit.val >> 60)
+        }
+        from = to
+        left = left & (left - 1)
+    }
+    BlockEnd { bytes: from, tokens: put, missed: 0 }
+}
+
+/// Encodes pretokens from `start` for as long as `cache` holds them and `sink` has room.
+/// Returns the span of the first pretoken it couldn't serve, `at..at` when it only ran out of
+/// room, or `end..end` when done.
+@inline(always)
+@overflow(wrap)
+priv fn hit_loop(
+    scheme: PretokenizerType,
     text: str,
     b: [u8],
     start: u64,
     end: u64,
-    prepend_meta: bool,
-    mut symbol_scratch: Vec<u32>,
-    mut scratch: MergeScratch,
-    mut out: Vec<u32>,
-) {
-    let dummy_arena: Vec<u32> = []
-    let _ = encode_sp_piece_uncached(
-        table, byte_to_id, char_to_id, unk_id,
-        text, b, start, end, prepend_meta, mut symbol_scratch, mut scratch, mut dummy_arena,
-    )
-    for i in 0..symbol_scratch.len() {
-        out.push(symbol_scratch[i])
+    cache: PretokenStore,
+    mut sink: TokenSink,
+) -> Span {
+    let slots: [u64] = cache.short.slots
+    let mask = cache.short.mask
+    let shift = cache.short.shift
+    let len = sink.len
+    let out = sink.buf.view_of_mut()
+    let hot = cache.hot.view_of()[0..HOT_WORDS]
+    let stop = Span { start: end, end }
+    let at = start
+    let scalar_until: u64 = 0
+    while at < end {
+        if has_block_path(scheme) && end - at >= BLOCK_SPAN && at >= scalar_until {
+            if out.len() - len < BLOCK_ROOM {
+                stop = Span { start: at, end: at }
+                break
+            }
+            let w = b[at..(at + BLOCK_SPAN)]
+            let starts = block_starts(scheme, text, w, at, end)
+            let done = encode_block(w, starts, hot, slots, mask, shift, mut out[len..(len + BLOCK_ROOM)])
+            len = len + done.tokens
+            if done.missed != 0 {
+                stop = Span { start: at + done.bytes, end: at + done.missed }
+                break
+            }
+            at = at + done.bytes
+            if done.bytes != 0 {
+                continue
+            }
+            scalar_until = at + 32
+        }
+        let next = advance_pretoken_fast(scheme, text, b, at, end)
+        let n = next - at
+        if n > 15 || b.len() - at < 16 || out.len() - len < 4 {
+            stop = Span { start: at, end: next }
+            break
+        }
+        let hit = probe_slots(slots, mask, shift, pack_short_key_words(b, at, n))
+        let inline_n = hit.val >> 60
+        if inline_n != 0 {
+            write_inline_hit(mut out[len..(len + 4)], hit)
+            len = len + inline_n
+        } else {
+            let spilled = hit.ext >> 32
+            if spilled == 0 || out.len() - len < spilled {
+                stop = Span { start: at, end: next }
+                break
+            }
+            let offset = hit.ext & 4294967295
+            for i in 0..spilled {
+                out[len + i] = cache.arena[offset + i]
+            }
+            len = len + spilled
+        }
+        at = next
+    }
+    sink.len = len
+    stop
+}
+
+// One copy of the loop per hot scheme, each with the scheme's tests folded away.
+@inline(never)
+priv fn hits_gpt2(text: str, b: [u8], start: u64, end: u64, cache: PretokenStore, mut sink: TokenSink) -> Span {
+    hit_loop(.Gpt2, text, b, start, end, cache, mut sink)
+}
+
+@inline(never)
+priv fn hits_gpt4(text: str, b: [u8], start: u64, end: u64, cache: PretokenStore, mut sink: TokenSink) -> Span {
+    hit_loop(.Gpt4, text, b, start, end, cache, mut sink)
+}
+
+@inline(never)
+priv fn hits_qwen2(text: str, b: [u8], start: u64, end: u64, cache: PretokenStore, mut sink: TokenSink) -> Span {
+    hit_loop(.Qwen2, text, b, start, end, cache, mut sink)
+}
+
+@inline(never)
+priv fn hits_olmo3(text: str, b: [u8], start: u64, end: u64, cache: PretokenStore, mut sink: TokenSink) -> Span {
+    hit_loop(.Olmo3, text, b, start, end, cache, mut sink)
+}
+
+@inline(never)
+priv fn hits_o200k(text: str, b: [u8], start: u64, end: u64, cache: PretokenStore, mut sink: TokenSink) -> Span {
+    hit_loop(.O200k, text, b, start, end, cache, mut sink)
+}
+
+@inline(never)
+priv fn hits_deepseek(text: str, b: [u8], start: u64, end: u64, cache: PretokenStore, mut sink: TokenSink) -> Span {
+    hit_loop(.DeepSeekV3, text, b, start, end, cache, mut sink)
+}
+
+@inline(never)
+priv fn hits_other(
+    scheme: PretokenizerType,
+    text: str,
+    b: [u8],
+    start: u64,
+    end: u64,
+    cache: PretokenStore,
+    mut sink: TokenSink,
+) -> Span {
+    hit_loop(scheme, text, b, start, end, cache, mut sink)
+}
+
+priv fn run_hits(
+    scheme: PretokenizerType,
+    text: str,
+    b: [u8],
+    start: u64,
+    end: u64,
+    cache: PretokenStore,
+    mut sink: TokenSink,
+) -> Span {
+    match scheme {
+        .Gpt2 => hits_gpt2(text, b, start, end, cache, mut sink),
+        .Gpt4 => hits_gpt4(text, b, start, end, cache, mut sink),
+        .Qwen2 => hits_qwen2(text, b, start, end, cache, mut sink),
+        .Olmo3 => hits_olmo3(text, b, start, end, cache, mut sink),
+        .O200k => hits_o200k(text, b, start, end, cache, mut sink),
+        .DeepSeekV3 => hits_deepseek(text, b, start, end, cache, mut sink),
+        _ => hits_other(scheme, text, b, start, end, cache, mut sink),
     }
 }
 
-priv fn encode_sentencepiece_segment(
-    mut tok: BigaTokenizer,
+/// Right-aligned digit groups depend on the whole run's length, so take the run in one go
+/// instead of rescanning it from every group. Returns the end of the run.
+priv fn encode_digit_groups(
+    tok: BigaTokenizer,
     text: str,
     b: [u8],
     start: u64,
     end: u64,
-    is_first: bool,
-    mut out: Vec<u32>,
-) {
-    let dummy = ShortPretokenCache.new(1)
-    encode_sentencepiece_segment_with_cache(
-        tok.table,
-        tok.byte_to_id,
-        tok.char_to_id,
-        tok.prepend_scheme,
-        tok.unk_id,
-        tok.sp_split_metaspace,
-        dummy,
-        false,
-        text,
-        b,
-        start,
-        end,
-        is_first,
-        mut tok.short_cache,
-        mut tok.token_arena,
-        mut tok.symbol_scratch,
-        mut tok.scratch,
-        mut out,
-    )
+    in_chunk: bool,
+    mut store: PretokenStore,
+    mut sink: TokenSink,
+) -> u64 {
+    let run = scan_digit_run(text, start, end)
+    let rem = run.start % 3
+    let at = start
+    let take = if rem == 0 { 3 } else { rem }
+    while at < run.end {
+        let next = scan_digits_n(text, at, run.end, take)
+        encode_pretoken_slow(tok, text, b, at, next, in_chunk, mut store, mut sink)
+        at = next
+        take = 3
+    }
+    at
 }
 
+/// Encodes a run of text with no added tokens in it.
 priv fn encode_segment(
-    mut tok: BigaTokenizer,
+    tok: BigaTokenizer,
     text: str,
     b: [u8],
     start: u64,
     end: u64,
     is_first: bool,
-    mut out: Vec<u32>,
+    in_chunk: bool,
+    mut store: PretokenStore,
+    mut sink: TokenSink,
 ) {
     if tok.nfc_normalize && has_combining_marks(text, start, end) {
         let norm = apply_nfc_slice(text, start, end)
-        let b_norm: [u8] = norm
-        encode_segment_raw(mut tok, norm, b_norm, 0, norm.len(), is_first, mut out)
+        encode_normalized(tok, norm, norm, 0, norm.len(), is_first, in_chunk, mut store, mut sink)
         return
     }
-    encode_segment_raw(mut tok, text, b, start, end, is_first, mut out)
+    encode_normalized(tok, text, b, start, end, is_first, in_chunk, mut store, mut sink)
 }
 
-@overflow(wrap)
-priv fn encode_segment_raw(
-    mut tok: BigaTokenizer,
+priv fn encode_normalized(
+    tok: BigaTokenizer,
     text: str,
     b: [u8],
     start: u64,
     end: u64,
     is_first: bool,
-    mut out: Vec<u32>,
+    in_chunk: bool,
+    mut store: PretokenStore,
+    mut sink: TokenSink,
 ) {
     if tok.is_sentencepiece {
-        encode_sentencepiece_segment(mut tok, text, b, start, end, is_first, mut out)
+        encode_sentencepiece_segment(tok, text, b, start, end, is_first, in_chunk, mut store, mut sink)
         return
     }
     let at = start
     while at < end {
-        if tok.scheme == .NemotronRightAligned && is_digit_at(text, at) {
-            let run = scan_digit_run(text, at, end)
-            let rem = run.start % 3
-            let first = if rem == 0 { 3 } else { rem }
-            let next = scan_digits_n(text, at, run.end, first)
-            let hit = encode_pretoken_hit(mut tok, text, b, at, next)
-            append_hit_tokens(hit, tok.token_arena, mut out)
-            at = next
-            while at < run.end {
-                let g_end = scan_digits_n(text, at, run.end, 3)
-                let g_hit = encode_pretoken_hit(mut tok, text, b, at, g_end)
-                append_hit_tokens(g_hit, tok.token_arena, mut out)
-                at = g_end
-            }
+        sink.reserve(256)
+        let stop = if in_chunk {
+            run_hits(tok.scheme, text, b, at, end, tok.store, mut sink)
+        } else {
+            run_hits(tok.scheme, text, b, at, end, store, mut sink)
+        }
+        at = stop.start
+        if at >= end {
+            break
+        }
+        if !in_chunk && store.hot_basis == 0 && at - start >= WARM_BYTES {
+            store.refresh_hot(tok.scheme, text, start, at)
+        }
+        if stop.end == at {
             continue
         }
-        let next = advance_pretoken(tok.scheme, text, at, end)
-        let hit = encode_pretoken_hit(mut tok, text, b, at, next)
-        append_hit_tokens(hit, tok.token_arena, mut out)
-        at = next
+        if tok.scheme == .NemotronRightAligned && is_digit_at(text, at) {
+            at = encode_digit_groups(tok, text, b, at, end, in_chunk, mut store, mut sink)
+            continue
+        }
+        encode_pretoken_slow(tok, text, b, at, stop.end, in_chunk, mut store, mut sink)
+        at = stop.end
     }
 }
 
@@ -755,201 +818,40 @@ pub fn BigaTokenizer.encode_range(
     start: u64,
     end: u64,
 ) -> Vec<u32> {
-    let b: [u8] = text
-    encode_range_inner(mut tok, text, b, start, end)
+    let sink = TokenSink.for_bytes(end - start)
+    encode_range_into(mut tok, text, start, end, mut sink)
+    sink.into_vec()
 }
 
+priv fn encode_range_into(mut tok: BigaTokenizer, text: str, start: u64, end: u64, mut sink: TokenSink) {
+    // Lift the store out so it can be written while the rest of `tok` is read.
+    let store = std.mem.replace(mut tok.store, PretokenStore.for_chunk(tok.store, 1))
+    encode_span(tok, text, start, end, true, false, mut store, mut sink)
+    store.refresh_hot(tok.scheme, text, start, end)
+    tok.store = move store
+}
+
+/// Encodes `text[start..end]`, matching added tokens atomically. Without `in_chunk`, `store`
+/// is the tokenizer's own store; with it, `store` is chunk-local and `tok.store` is shared.
 @overflow(wrap)
-priv fn encode_range_inner(
-    mut tok: BigaTokenizer,
+priv fn encode_span(
+    tok: BigaTokenizer,
     text: str,
-    b: [u8],
     start: u64,
     end: u64,
-) -> Vec<u32> {
-    let out: Vec<u32> = Vec.with_capacity((end - start) / 3 + 4)
+    is_first: bool,
+    in_chunk: bool,
+    mut store: PretokenStore,
+    mut sink: TokenSink,
+) {
+    let b: [u8] = text
     if tok.added_tokens.is_empty() {
-        encode_segment(mut tok, text, b, start, end, true, mut out)
-        return out
+        encode_segment(tok, text, b, start, end, is_first, in_chunk, mut store, mut sink)
+        return
     }
     let seg_start = start
     let at = start
-    let first_seg = true
-    let m0 = tok.added_mask0
-    let m1 = tok.added_mask1
-    let m2 = tok.added_mask2
-    let m3 = tok.added_mask3
-    let uc = tok.added_unique_first
-    let fb0 = tok.added_single_byte
-    let fb1 = tok.added_second_byte
-    while at < end {
-        at = find_next_added_candidate(b, at, end, uc, fb0, fb1, m0, m1, m2, m3)
-        if at >= end {
-            break
-        }
-        let cur = b[at]
-        if cur == 32 && tok.added_space_requires_double && (at + 1 >= end || b[at + 1] != 32) {
-            at = at + 1
-            continue
-        }
-        if match_added_at(tok.added_tokens, tok.added_by_first[cur.to_u64()], b, seg_start, at, end) is .Some(m) {
-            let def = tok.added_tokens[m.start]
-            let left_end = if def.lstrip {
-                strip_ws_right(text, seg_start, at)
-            } else {
-                at
-            }
-            if left_end > seg_start {
-                encode_segment(mut tok, text, b, seg_start, left_end, first_seg, mut out)
-                first_seg = false
-            }
-            out.push(def.id)
-            let right_start = if def.rstrip {
-                strip_ws_left(text, m.end, end)
-            } else {
-                m.end
-            }
-            at = right_start
-            seg_start = at
-            first_seg = tok.prepend_scheme == .Always
-            continue
-        }
-        at = at + 1
-    }
-    if seg_start < end {
-        encode_segment(mut tok, text, b, seg_start, end, first_seg, mut out)
-    }
-    out
-}
-
-// ---------------------------------------------------------------------------
-// Lock-free multi-core parallel encoding (std.tasks.par_map over PoolTasks)
-// ---------------------------------------------------------------------------
-
-@inline(always)
-@overflow(wrap)
-priv fn encode_pretoken_local(
-    tok: BigaTokenizer,
-    text: str,
-    b: [u8],
-    start: u64,
-    end: u64,
-    mut short_cache: ShortPretokenCache,
-    mut long_cache: Map<str, Span>,
-    mut token_arena: Vec<u32>,
-    mut symbol_scratch: Vec<u32>,
-    mut scratch: MergeScratch,
-) -> CacheHit {
-    let byte_len = end - start
-    if byte_len <= 15 {
-        let key = pack_short_key_bytes(b, start, end)
-        if tok.short_cache.lookup(key) is .Some(shared_hit) {
-            if ((shared_hit.val >> 60) & 7) > 0 {
-                return shared_hit
-            }
-        }
-        if short_cache.lookup(key) is .Some(hit) {
-            return hit
-        }
-        let hit = encode_uncached_local(tok, text, b, start, end, mut symbol_scratch, mut scratch, mut token_arena)
-        let _ = short_cache.insert(key, hit)
-        return hit
-    }
-    let slice = text[start..end].clone()
-    if long_cache.lookup(slice) is .Some(span) {
-        return pack_arena_hit(span.start.to_u32(), span.end.to_u32())
-    }
-    let hit = encode_uncached_local(tok, text, b, start, end, mut symbol_scratch, mut scratch, mut token_arena)
-    let inline_n = (hit.val >> 60) & 7
-    if inline_n > 0 {
-        let offset = token_arena.len()
-        for i in 0..symbol_scratch.len() {
-            token_arena.push(symbol_scratch[i])
-        }
-        long_cache.insert(move slice, Span { start: offset, end: inline_n })
-    } else {
-        let offset = hit.ext & 4294967295
-        let len = hit.ext >> 32
-        long_cache.insert(move slice, Span { start: offset, end: len })
-    }
-    hit
-}
-
-@overflow(wrap)
-priv fn encode_uncached_local(
-    tok: BigaTokenizer,
-    text: str,
-    b: [u8],
-    start: u64,
-    end: u64,
-    mut symbol_scratch: Vec<u32>,
-    mut scratch: MergeScratch,
-    mut token_arena: Vec<u32>,
-) -> CacheHit {
-    if tok.ignore_merges {
-        let raw_slice = text[start..end]
-        if tok.whole_word_vocab.lookup(raw_slice) is .Some(wid) {
-            symbol_scratch.clear()
-            symbol_scratch.push(wid)
-            return pack_inline_hit(symbol_scratch)
-        }
-    }
-    symbol_scratch.clear()
-    for i in start..end {
-        symbol_scratch.push(tok.byte_to_id[b[i].to_u64()])
-    }
-    bpe_merge(tok.table, mut symbol_scratch, mut scratch)
-    let len = symbol_scratch.len()
-    if len <= 4 {
-        return pack_inline_hit(symbol_scratch)
-    }
-    let offset = token_arena.len()
-    for i in 0..len {
-        token_arena.push(symbol_scratch[i])
-    }
-    pack_arena_hit(offset.to_u32(), len.to_u32())
-}
-
-priv fn encode_chunk_local(
-    tok: BigaTokenizer,
-    text: str,
-    start: u64,
-    end: u64,
-    is_first_chunk: bool,
-) -> Vec<u32> {
-    encode_chunk_local_raw(tok, text, start, end, is_first_chunk)
-}
-
-@overflow(wrap)
-priv fn encode_chunk_local_raw(
-    tok: BigaTokenizer,
-    text: str,
-    start: u64,
-    end: u64,
-    is_first_chunk: bool,
-) -> Vec<u32> {
-    let b: [u8] = text
-    let short_cache = ShortPretokenCache.new(9)
-    if tok.short_cache.max_slots > 0 {
-        let per_worker = tok.short_cache.max_slots / 8
-        short_cache.max_slots = if per_worker > 512 { per_worker } else { 512 }
-    }
-    let long_cache: Map<str, Span> = Map.new()
-    let token_arena: Vec<u32> = Vec.with_capacity(256)
-    let symbol_scratch: Vec<u32> = Vec.with_capacity(64)
-    let scratch = MergeScratch.new()
-    let out: Vec<u32> = Vec.with_capacity((end - start) / 3 + 16)
-
-    if tok.added_tokens.is_empty() {
-        encode_segment_local(
-            tok, text, b, start, end, is_first_chunk,
-            mut short_cache, mut long_cache, mut token_arena, mut symbol_scratch, mut scratch, mut out,
-        )
-        return out
-    }
-    let seg_start = start
-    let at = start
-    let first_seg = is_first_chunk
+    let first_seg = is_first
     let m0 = tok.added_mask0
     let m1 = tok.added_mask1
     let m2 = tok.added_mask2
@@ -971,15 +873,10 @@ priv fn encode_chunk_local_raw(
             let def = tok.added_tokens[m.start]
             let left_end = if def.lstrip { strip_ws_right(text, seg_start, at) } else { at }
             if left_end > seg_start {
-                encode_segment_local(
-                    tok, text, b, seg_start, left_end, first_seg,
-                    mut short_cache, mut long_cache, mut token_arena, mut symbol_scratch, mut scratch, mut out,
-                )
-                first_seg = false
+                encode_segment(tok, text, b, seg_start, left_end, first_seg, in_chunk, mut store, mut sink)
             }
-            out.push(def.id)
-            let right_start = if def.rstrip { strip_ws_left(text, m.end, end) } else { m.end }
-            at = right_start
+            sink.push(def.id)
+            at = if def.rstrip { strip_ws_left(text, m.end, end) } else { m.end }
             seg_start = at
             first_seg = tok.prepend_scheme == .Always
             continue
@@ -987,105 +884,29 @@ priv fn encode_chunk_local_raw(
         at = at + 1
     }
     if seg_start < end {
-        encode_segment_local(
-            tok, text, b, seg_start, end, first_seg,
-            mut short_cache, mut long_cache, mut token_arena, mut symbol_scratch, mut scratch, mut out,
-        )
+        encode_segment(tok, text, b, seg_start, end, first_seg, in_chunk, mut store, mut sink)
     }
-    out
 }
 
-priv fn encode_segment_local(
-    tok: BigaTokenizer,
-    text: str,
-    b: [u8],
-    start: u64,
-    end: u64,
-    is_first: bool,
-    mut short_cache: ShortPretokenCache,
-    mut long_cache: Map<str, Span>,
-    mut token_arena: Vec<u32>,
-    mut symbol_scratch: Vec<u32>,
-    mut scratch: MergeScratch,
-    mut out: Vec<u32>,
-) {
-    if tok.nfc_normalize && has_combining_marks(text, start, end) {
-        let norm = apply_nfc_slice(text, start, end)
-        let b_norm: [u8] = norm
-        encode_segment_local_raw(
-            tok, norm, b_norm, 0, norm.len(), is_first,
-            mut short_cache, mut long_cache, mut token_arena, mut symbol_scratch, mut scratch, mut out,
-        )
-        return
-    }
-    encode_segment_local_raw(
-        tok, text, b, start, end, is_first,
-        mut short_cache, mut long_cache, mut token_arena, mut symbol_scratch, mut scratch, mut out,
-    )
+// ---------------------------------------------------------------------------
+// Lock-free multi-core parallel encoding (work-stealing chunks over PoolTasks)
+// ---------------------------------------------------------------------------
+
+priv const CHUNKS_PER_WORKER: u64 = 4
+// Text encoded sequentially before its frequencies are worth sampling
+priv const WARM_BYTES: u64 = 262144
+priv const MIN_CHUNK_BYTES: u64 = 16384
+
+priv struct ChunkResult {
+    ids: Vec<u32>,
+    learned: PretokenStore,
 }
 
-@overflow(wrap)
-priv fn encode_segment_local_raw(
-    tok: BigaTokenizer,
-    text: str,
-    b: [u8],
-    start: u64,
-    end: u64,
-    is_first: bool,
-    mut short_cache: ShortPretokenCache,
-    mut long_cache: Map<str, Span>,
-    mut token_arena: Vec<u32>,
-    mut symbol_scratch: Vec<u32>,
-    mut scratch: MergeScratch,
-    mut out: Vec<u32>,
-) {
-    if tok.is_sentencepiece {
-        encode_sentencepiece_segment_with_cache(
-            tok.table,
-            tok.byte_to_id,
-            tok.char_to_id,
-            tok.prepend_scheme,
-            tok.unk_id,
-            tok.sp_split_metaspace,
-            tok.short_cache,
-            true,
-            text, b, start, end, is_first,
-            mut short_cache, mut token_arena, mut symbol_scratch, mut scratch, mut out,
-        )
-        return
-    }
-    let at = start
-    while at < end {
-        if tok.scheme == .NemotronRightAligned && is_digit_at(text, at) {
-            let run = scan_digit_run(text, at, end)
-            let rem = run.start % 3
-            let first = if rem == 0 { 3 } else { rem }
-            let next = scan_digits_n(text, at, run.end, first)
-            let hit = encode_pretoken_local(
-                tok, text, b, at, next,
-                mut short_cache, mut long_cache, mut token_arena, mut symbol_scratch, mut scratch,
-            )
-            append_hit_tokens(hit, token_arena, mut out)
-            at = next
-            while at < run.end {
-                let g_end = scan_digits_n(text, at, run.end, 3)
-                let g_hit = encode_pretoken_local(
-                    tok, text, b, at, g_end,
-                    mut short_cache, mut long_cache, mut token_arena, mut symbol_scratch, mut scratch,
-                )
-                append_hit_tokens(g_hit, token_arena, mut out)
-                at = g_end
-            }
-            continue
-        }
-        let next = advance_pretoken(tok.scheme, text, at, end)
-        let hit = encode_pretoken_local(
-            tok, text, b, at, next,
-            mut short_cache, mut long_cache, mut token_arena, mut symbol_scratch, mut scratch,
-        )
-        append_hit_tokens(hit, token_arena, mut out)
-        at = next
-    }
+priv fn encode_chunk(tok: BigaTokenizer, text: str, sp: Span, parts: u64) -> ChunkResult {
+    let learned = PretokenStore.for_chunk(tok.store, parts)
+    let sink = TokenSink.for_bytes(sp.end - sp.start)
+    encode_span(tok, text, sp.start, sp.end, sp.start == 0, true, mut learned, mut sink)
+    ChunkResult { ids: sink.into_vec(), learned: move learned }
 }
 
 priv fn is_ascii_alpha_byte(c: u8) -> bool {
@@ -1107,6 +928,25 @@ priv fn find_safe_split_point(b: [u8], target: u64, end: u64) -> u64 {
     end
 }
 
+/// `find_safe_split_point`, but never right after an `rstrip` added token: the space that
+/// starts the next chunk belongs to that token.
+priv fn find_chunk_split(tok: BigaTokenizer, b: [u8], target: u64, end: u64) -> u64 {
+    let at = find_safe_split_point(b, target, end)
+    while at < end && follows_rstrip_token(tok, b, at) {
+        at = find_safe_split_point(b, at + 1, end)
+    }
+    at
+}
+
+priv fn follows_rstrip_token(tok: BigaTokenizer, b: [u8], at: u64) -> bool {
+    for def in tok.added_tokens {
+        if def.rstrip && !def.content.is_empty() && std.bytes.ends_with(b[0..at], def.content) {
+            return true
+        }
+    }
+    false
+}
+
 pub fn BigaTokenizer.encode_parallel(
     mut tok: BigaTokenizer,
     text: str,
@@ -1122,15 +962,15 @@ pub fn BigaTokenizer.encode_parallel(
     // workers immediately enjoy ~98%+ lock-free L1/L2 cache hits on the rest of the text.
     let prefix_ids: Vec<u32> = []
     let body_start: u64 = 0
-    if tok.short_cache.count < 256 && n >= 524288 {
-        let warm_end = find_safe_split_point(b, 262144, n)
+    if tok.store.short.count < 256 && n >= WARM_BYTES * 2 {
+        let warm_end = find_chunk_split(tok, b, WARM_BYTES, n)
         if warm_end < n {
             prefix_ids = tok.encode_range(text, 0, warm_end)
             body_start = warm_end
         }
     }
     let rem = n - body_start
-    let num_chunks = width
+    let num_chunks = std.num.clamp(rem / MIN_CHUNK_BYTES, 1, width * CHUNKS_PER_WORKER)
     let step = rem / num_chunks
     let spans: Vec<Span> = Vec.with_capacity(num_chunks)
     let cur = body_start
@@ -1139,7 +979,7 @@ pub fn BigaTokenizer.encode_parallel(
             break
         }
         let target = if ci + 1 == num_chunks { n } else { cur + step }
-        let split = if target >= n { n } else { find_safe_split_point(b, target, n) }
+        let split = if target >= n { n } else { find_chunk_split(tok, b, target, n) }
         if split > cur {
             spans.push(Span { start: cur, end: split })
             cur = split
@@ -1151,29 +991,21 @@ pub fn BigaTokenizer.encode_parallel(
     if spans.len() == 1 && prefix_ids.is_empty() {
         return tok.encode(text)
     }
-    let results = std.tasks.par_map(spans, |sp| {
-        encode_chunk_local(tok, text, sp.start, sp.end, sp.start == 0)
+    let results = std.tasks.par_map_dynamic(spans, 1, |sp| {
+        encode_chunk(tok, text, sp, width)
     })
     let total = prefix_ids.len()
-    for i in 0..results.len() {
-        total = total + results[i].len()
+    for r in results {
+        total = total + r.ids.len()
     }
     let out: Vec<u32> = Vec.with_capacity(total)
-    append_u32_vec(mut out, prefix_ids)
-    for i in 0..results.len() {
-        append_u32_vec(mut out, results[i])
+    out.append_copy(prefix_ids)
+    for r in results {
+        out.append_copy(r.ids)
+        tok.store.absorb(r.learned)
     }
+    tok.store.refresh_hot(tok.scheme, text, 0, n)
     out
-}
-
-@overflow(wrap)
-priv fn append_u32_vec(mut out: Vec<u32>, src: Vec<u32>) {
-    let n = src.len()
-    let i: u64 = 0
-    while i < n {
-        out.push(src[i])
-        i = i + 1
-    }
 }
 
 pub fn BigaTokenizer.encode(mut tok: BigaTokenizer, text: str) -> Vec<u32> {
@@ -1188,18 +1020,22 @@ pub fn BigaTokenizer.encode_batch(mut tok: BigaTokenizer, texts: Vec<str>) -> Ve
     out
 }
 
+priv const COUNT_WINDOW: u64 = 65536
+
 pub fn BigaTokenizer.count(mut tok: BigaTokenizer, text: str) -> u64 {
     if !tok.added_tokens.is_empty() || tok.is_sentencepiece || tok.nfc_normalize {
         return tok.encode(text).len()
     }
+    // Same split rule as encode_parallel; one small sink is reused for every window.
     let b: [u8] = text
+    let sink = TokenSink.for_bytes(COUNT_WINDOW)
     let total: u64 = 0
     let at: u64 = 0
-    let end = text.len()
-    while at < end {
-        let next = advance_pretoken(tok.scheme, text, at, end)
-        let hit = encode_pretoken_hit(mut tok, text, b, at, next)
-        total = total + hit_token_count(hit)
+    while at < text.len() {
+        let next = find_safe_split_point(b, at + COUNT_WINDOW, text.len())
+        encode_range_into(mut tok, text, at, next, mut sink)
+        total = total + sink.len
+        sink.len = 0
         at = next
     }
     total
@@ -1332,23 +1168,21 @@ pub fn BigaTokenizer.set_max_cache_bytes(mut tok: BigaTokenizer, max_bytes: u64)
     while slots * 2 <= target {
         slots = slots * 2
     }
-    tok.short_cache.max_slots = slots
+    tok.store.short.max_slots = slots
     let long_cap = max_bytes / 128
-    tok.max_long_entries = if long_cap >= 8 { long_cap } else { 8 }
+    tok.store.max_long = if long_cap >= 8 { long_cap } else { 8 }
 }
 
 pub fn BigaTokenizer.clear_cache(mut tok: BigaTokenizer) {
-    tok.short_cache.clear()
-    tok.token_arena.clear()
-    tok.long_cache = Map.new()
+    tok.store.clear()
 }
 
 pub fn BigaTokenizer.cache_entries(tok: BigaTokenizer) -> u64 {
-    tok.short_cache.count
+    tok.store.short.count
 }
 
 pub fn BigaTokenizer.cache_generations(tok: BigaTokenizer) -> u64 {
-    tok.short_cache.generations
+    tok.store.short.generations
 }
 
 pub fn BigaTokenizer.vocab_size(tok: BigaTokenizer) -> u64 {
@@ -1435,12 +1269,7 @@ priv fn build_from_vocab_entries(
         prepend_scheme: .Never,
         unk_id: NO_MERGE,
         char_to_id: Map.new(),
-        token_arena: [],
-        short_cache: ShortPretokenCache.new(10),
-        long_cache: Map.new(),
-        max_long_entries: 0,
-        scratch: MergeScratch.new(),
-        symbol_scratch: [],
+        store: PretokenStore.new(),
         added_tokens: [],
         added_mask0: 0,
         added_mask1: 0,
@@ -1921,12 +1750,7 @@ priv fn build_hf_tokenizer(
         prepend_scheme: prepend,
         unk_id,
         char_to_id: move char_to_id,
-        token_arena: [],
-        short_cache: ShortPretokenCache.new(10),
-        long_cache: Map.new(),
-        max_long_entries: 0,
-        scratch: MergeScratch.new(),
-        symbol_scratch: [],
+        store: PretokenStore.new(),
         added_tokens: [],
         added_mask0: 0,
         added_mask1: 0,
@@ -2110,12 +1934,7 @@ pub fn BigaTokenizer.builtin_gpt2() -> BigaTokenizer {
         prepend_scheme: .Never,
         unk_id: NO_MERGE,
         char_to_id: Map.new(),
-        token_arena: [],
-        short_cache: ShortPretokenCache.new(10),
-        long_cache: Map.new(),
-        max_long_entries: 0,
-        scratch: MergeScratch.new(),
-        symbol_scratch: [],
+        store: PretokenStore.new(),
         added_tokens: [],
         added_mask0: 0,
         added_mask1: 0,
